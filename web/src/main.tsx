@@ -1,15 +1,52 @@
-// Polyfills MUST run first: stellar-sdk's codec chain touches the Buffer
-// global at import time (see src/lib/polyfills.ts). Keep this import first.
-import "./lib/polyfills";
-import React from "react";
-import ReactDOM from "react-dom/client";
-import "@fontsource-variable/inter";
-import "@fontsource-variable/space-grotesk";
-import "./styles/global.css";
-import App from "./App";
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { BrowserRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
+/* Browser Buffer polyfill - must run first: the stellar-sdk codec chain
+   (and the wallet adapter) reference Node's Buffer global at import time. */
+import "@/lib/buffer-polyfill";
+
+/* Brand fonts - self-hosted via @fontsource (no runtime font CDN). */
+import "@fontsource-variable/plus-jakarta-sans";
+import "@fontsource-variable/inter";
+
+import "@/styles/tokens.css";
+import "@/styles/base.css";
+
+import { ToastProvider } from "@/components/ui/Toast";
+import { App } from "@/App";
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      /* Chain reads are cheap and change on every block; poll or refetch
+         manually rather than aggressively refetching. */
+      staleTime: 15_000,
+      /* One retry, then a visible, recoverable error state. Combined with
+         the per-request timeout in @/lib/stellar/fetchShim (8s), a dead or
+         degraded RPC surfaces a Retry error card within ~17s instead of
+         skeletoning for ~40s (the reported post-creation freeze). The
+         20s refetch interval and window-focus refetches keep retrying in
+         the background, so the error heals itself as soon as the chain
+         answers. */
+      retry: 1,
+      refetchOnWindowFocus: true,
+    },
+  },
+});
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <ToastProvider>
+          <a className="skip-link" href="#main-content">
+            Skip to main content
+          </a>
+          <App />
+        </ToastProvider>
+      </BrowserRouter>
+    </QueryClientProvider>
+  </StrictMode>,
 );

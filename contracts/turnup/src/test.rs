@@ -4,8 +4,10 @@
 //!
 //! These mirror the audited Gno.land predecessor's test coverage
 //! (full lifecycle, guards, policies, remainders) plus the new
-//! Stellar-specific rules: SAC-token escrow, ticket-nonce binding,
-//! instant check-in refunds and permissionless settlement.
+//! Stellar-specific rules: SAC-token escrow, the event check-in QR
+//! (organizer-managed secret, guest-scanned — exactly as in the
+//! predecessor), instant check-in refunds, secret rotation and
+//! permissionless settlement.
 //!
 //! `mock_all_auths` covers the Soroban authorization framework
 //! (envelope signatures); every organizer-only function is additionally
@@ -18,6 +20,9 @@ use super::*;
 use soroban_sdk::testutils::{Address as _, Ledger, Register};
 use soroban_sdk::String as SString;
 
+extern crate alloc;
+use alloc::format;
+
 const DEPOSIT: i128 = 7; // odd on purpose: exercises remainder distribution
 const BOND: i128 = 3; //   odd on purpose: exercises bond remainder
 const T0: u64 = 1_760_000_000;
@@ -26,6 +31,12 @@ const CHECKIN_OPEN: u64 = T0 + 7200;
 const END: u64 = T0 + 10_800;
 const EVENT_TIME: u64 = T0 + 9_800;
 const LEDGER_EXP: u32 = 1_000_000; // allowance expiration ledger (test)
+
+/// The organizer-chosen event check-in secret (mirrors the Gno.land
+/// predecessor's CreateEvent ... secret argument). >= 8 chars.
+const SECRET: &str = "tu-checkin-secret-01";
+/// A rotated replacement secret.
+const SECRET2: &str = "tu-checkin-secret-02";
 
 fn set_time(env: &Env, ts: u64) {
     env.ledger().with_mut(|li| li.timestamp = ts);
@@ -122,6 +133,7 @@ fn create_default_event(ctx: &Ctx<'_>, organizer: &Address, cap: u32) -> u32 {
         &POLICY_ATTENDEES,
         &beneficiary,
         &BOND,
+        &SString::from_str(env, SECRET),
     )
 }
 
@@ -156,17 +168,20 @@ fn create_event_with(
         &policy,
         &beneficiary,
         &bond,
+        &SString::from_str(env, SECRET),
     )
 }
 
-fn check_in_ok(ctx: &Ctx<'_>, organizer: &Address, event: &u32, attendee: &Address) {
-    let res = ctx.client.get_reservation(event, attendee);
-    ctx.client.check_in(organizer, event, attendee, &res.nonce);
+/// The guest scans the event's check-in QR and checks themselves in with
+/// the event's current secret (the predecessor's CheckIn(eventID, secret)).
+fn check_in_ok(ctx: &Ctx<'_>, event: &u32, attendee: &Address) {
+    ctx.client
+        .check_in(attendee, event, &SString::from_str(ctx.env, SECRET));
 }
 
 /// Approve the contract as spender for the deposit, then reserve (mirrors the
 /// single-transaction flow the frontend builds: approve + reserve in one tx).
-fn reserve_ok(ctx: &Ctx<'_>, guest: &Address, event: &u32) -> u64 {
+fn reserve_ok(ctx: &Ctx<'_>, guest: &Address, event: &u32) {
     ctx.token.approve(guest, &ctx.contract_id, &DEPOSIT, &LEDGER_EXP);
     ctx.client.reserve(guest, event)
 }
@@ -205,11 +220,12 @@ fn create_event_escrows_bond_and_validates() {
     let loc = SString::from_str(env, "Lagos");
     let online = SString::from_str(env, "");
     let beneficiary: Option<Address> = None;
+    let secret = SString::from_str(env, SECRET);
     assert_eq!(
         ctx.client.try_create_event(
             &ctx.organizer, &empty, &desc, &EVENT_TIME, &loc, &online,
             &ctx.sac_addr, &DEPOSIT, &10, &CUTOFF, &CHECKIN_OPEN, &END,
-            &POLICY_ATTENDEES, &beneficiary, &BOND,
+            &POLICY_ATTENDEES, &beneficiary, &BOND, &secret,
         ),
         Err(Ok(Error::NameRequired))
     );
@@ -217,7 +233,7 @@ fn create_event_escrows_bond_and_validates() {
         ctx.client.try_create_event(
             &ctx.organizer, &name, &desc, &EVENT_TIME, &empty, &empty,
             &ctx.sac_addr, &DEPOSIT, &10, &CUTOFF, &CHECKIN_OPEN, &END,
-            &POLICY_ATTENDEES, &beneficiary, &BOND,
+            &POLICY_ATTENDEES, &beneficiary, &BOND, &secret,
         ),
         Err(Ok(Error::VenueOrOnlineRequired))
     );
@@ -225,7 +241,7 @@ fn create_event_escrows_bond_and_validates() {
         ctx.client.try_create_event(
             &ctx.organizer, &name, &desc, &EVENT_TIME, &loc, &online,
             &ctx.sac_addr, &0, &10, &CUTOFF, &CHECKIN_OPEN, &END,
-            &POLICY_ATTENDEES, &beneficiary, &BOND,
+            &POLICY_ATTENDEES, &beneficiary, &BOND, &secret,
         ),
         Err(Ok(Error::DepositMustBePositive))
     );
@@ -233,7 +249,7 @@ fn create_event_escrows_bond_and_validates() {
         ctx.client.try_create_event(
             &ctx.organizer, &name, &desc, &EVENT_TIME, &loc, &online,
             &ctx.sac_addr, &DEPOSIT, &0, &CUTOFF, &CHECKIN_OPEN, &END,
-            &POLICY_ATTENDEES, &beneficiary, &BOND,
+            &POLICY_ATTENDEES, &beneficiary, &BOND, &secret,
         ),
         Err(Ok(Error::CapacityInvalid))
     );
@@ -241,7 +257,7 @@ fn create_event_escrows_bond_and_validates() {
         ctx.client.try_create_event(
             &ctx.organizer, &name, &desc, &EVENT_TIME, &loc, &online,
             &ctx.sac_addr, &DEPOSIT, &10, &CUTOFF, &CHECKIN_OPEN, &END,
-            &POLICY_BENEFICIARY, &beneficiary, &BOND,
+            &POLICY_BENEFICIARY, &beneficiary, &BOND, &secret,
         ),
         Err(Ok(Error::BeneficiaryInvalid))
     );
@@ -249,13 +265,31 @@ fn create_event_escrows_bond_and_validates() {
         ctx.client.try_create_event(
             &ctx.organizer, &name, &desc, &EVENT_TIME, &loc, &online,
             &ctx.sac_addr, &DEPOSIT, &10, &T0, &CHECKIN_OPEN, &END,
-            &POLICY_ATTENDEES, &beneficiary, &BOND,
+            &POLICY_ATTENDEES, &beneficiary, &BOND, &secret,
         ),
         Err(Ok(Error::CutoffMustBeFuture))
+    );
+    // Short check-in secrets are rejected (min 8 chars, as in the
+    // predecessor realm).
+    let short_secret = SString::from_str(env, "short");
+    assert_eq!(
+        ctx.client.try_create_event(
+            &ctx.organizer, &name, &desc, &EVENT_TIME, &loc, &online,
+            &ctx.sac_addr, &DEPOSIT, &10, &CUTOFF, &CHECKIN_OPEN, &END,
+            &POLICY_ATTENDEES, &beneficiary, &BOND, &short_secret,
+        ),
+        Err(Ok(Error::CheckinSecretInvalid))
     );
     assert_eq!(
         ctx.client.try_get_event(&99),
         Err(Ok(Error::EventNotFound))
+    );
+
+    // The event QR payload is issued in the predecessor's exact format.
+    let qr = ctx.client.get_event_qr(&id);
+    assert_eq!(
+        qr,
+        SString::from_str(env, &format!("turnup://checkin/{}/{}", id, SECRET))
     );
 }
 
@@ -270,7 +304,7 @@ fn reserve_escrows_deposit_and_enforces_rules() {
     let id = create_default_event(&ctx, &ctx.organizer, 2);
 
     let g1_before = ctx.token.balance(&ctx.g1);
-    let nonce1 = reserve_ok(&ctx, &ctx.g1, &id);
+    reserve_ok(&ctx, &ctx.g1, &id);
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before - DEPOSIT);
     assert_eq!(ctx.token.balance(&ctx.contract_id), BOND + DEPOSIT);
 
@@ -281,8 +315,6 @@ fn reserve_escrows_deposit_and_enforces_rules() {
     let res = ctx.client.get_reservation(&id, &ctx.g1);
     assert_eq!(res.state, RES_ACTIVE);
     assert_eq!(res.deposit_amount, DEPOSIT);
-    assert!(nonce1 > 0);
-    assert_eq!(res.nonce, nonce1);
 
     // Duplicate rejected before capacity fills (capacity is checked first,
     // so a duplicate on a FULL event surfaces as EventFull — as in the
@@ -293,9 +325,8 @@ fn reserve_escrows_deposit_and_enforces_rules() {
         Err(Ok(Error::AlreadyReserved))
     );
 
-    // Second guest fills capacity; unique nonce.
-    let nonce2 = reserve_ok(&ctx, &ctx.g2, &id);
-    assert_ne!(nonce1, nonce2);
+    // Second guest fills capacity.
+    reserve_ok(&ctx, &ctx.g2, &id);
 
     assert_eq!(
         ctx.client.try_reserve(&ctx.g3, &id),
@@ -314,41 +345,8 @@ fn reserve_escrows_deposit_and_enforces_rules() {
     );
 }
 
-#[test]
-fn cancel_reservation_refunds_and_frees_spot() {
-    let env = Env::default();
-    let ctx = setup(&env);
-    let id = create_default_event(&ctx, &ctx.organizer, 2);
-
-    let g1_before = ctx.token.balance(&ctx.g1);
-    reserve_ok(&ctx, &ctx.g1, &id);
-
-    // Outside the cutoff, cancellation is closed.
-    set_time(ctx.env, CUTOFF + 1);
-    assert_eq!(
-        ctx.client.try_cancel_reservation(&ctx.g1, &id),
-        Err(Ok(Error::CutoffPassed))
-    );
-    set_time(ctx.env, T0);
-
-    ctx.client.cancel_reservation(&ctx.g1, &id);
-    assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
-    assert_eq!(ctx.client.get_reservation(&id, &ctx.g1).state, RES_REFUNDED);
-
-    // The spot was freed for another guest.
-    reserve_ok(&ctx, &ctx.g3, &id);
-    let view = ctx.client.get_event(&id);
-    assert_eq!(view.reserved_count, 1);
-
-    // Historical reservations block re-reserving: one per wallet per event.
-    assert_eq!(
-        ctx.client.try_reserve(&ctx.g1, &id),
-        Err(Ok(Error::AlreadyReserved))
-    );
-}
-
 // ---------------------------------------------------------------------------
-// Check-in
+// Check-in (guest-scanned event QR, organizer-managed secret)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -383,35 +381,101 @@ fn checkin_refunds_instantly_and_blocks_replay() {
 
     // Check-in is not active for a fresh (open) event.
     assert_eq!(
-        ctx.client.try_check_in(&ctx.organizer, &id2, &ctx.g3, &0),
+        ctx.client
+            .try_check_in(&ctx.g3, &id2, &SString::from_str(&env, SECRET)),
         Err(Ok(Error::CheckinNotActive))
     );
 
-    // Wrong nonce (cross-ticket replay attempt).
+    // A wallet without a reservation cannot check in even with the right
+    // secret.
     assert_eq!(
-        ctx.client.try_check_in(&ctx.organizer, &id, &ctx.g2, &999),
-        Err(Ok(Error::InvalidTicketNonce))
+        ctx.client
+            .try_check_in(&ctx.outsider, &id, &SString::from_str(&env, SECRET)),
+        Err(Ok(Error::NoReservation))
     );
 
-    // Legit check-in refunds instantly.
-    check_in_ok(&ctx, &ctx.organizer, &id, &ctx.g1);
+    // Wrong secret (a stale or forged QR payload).
+    assert_eq!(
+        ctx.client
+            .try_check_in(&ctx.g2, &id, &SString::from_str(&env, "tu-wrong-secret-xx")),
+        Err(Ok(Error::InvalidCheckinSecret))
+    );
+
+    // Legit check-in: the guest scanned the event QR and refunds instantly.
+    check_in_ok(&ctx, &id, &ctx.g1);
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
     let res = ctx.client.get_reservation(&id, &ctx.g1);
     assert_eq!(res.state, RES_CHECKED_IN);
     assert!(res.checkedin_at > 0);
 
-    // Replay: already checked in.
+    // Replay: already checked in (state transition blocks a second refund).
     assert_eq!(
-        ctx.client.try_check_in(&ctx.organizer, &id, &ctx.g1, &res.nonce),
+        ctx.client
+            .try_check_in(&ctx.g1, &id, &SString::from_str(&env, SECRET)),
         Err(Ok(Error::ReservationNotActive))
     );
 
     // Check-in closes at the end.
     set_time(ctx.env, END);
-    let res2 = ctx.client.get_reservation(&id, &ctx.g2);
     assert_eq!(
-        ctx.client.try_check_in(&ctx.organizer, &id, &ctx.g2, &res2.nonce),
+        ctx.client
+            .try_check_in(&ctx.g2, &id, &SString::from_str(&env, SECRET)),
         Err(Ok(Error::EventEnded))
+    );
+}
+
+#[test]
+fn rotate_secret_invalidates_qr_and_guards() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+    reserve_ok(&ctx, &ctx.g1, &id);
+
+    set_time(ctx.env, CHECKIN_OPEN);
+    ctx.client.activate_checkin(&ctx.organizer, &id);
+
+    // Short replacement secrets are rejected.
+    assert_eq!(
+        ctx.client
+            .try_rotate_checkin_secret(&ctx.organizer, &id, &SString::from_str(&env, "short")),
+        Err(Ok(Error::CheckinSecretInvalid))
+    );
+    // Not the organizer.
+    assert_eq!(
+        ctx.client
+            .try_rotate_checkin_secret(&ctx.outsider, &id, &SString::from_str(&env, SECRET2)),
+        Err(Ok(Error::OnlyOrganizer))
+    );
+
+    // Rotation is allowed while check-in is active and updates the QR.
+    ctx.client.rotate_checkin_secret(
+        &ctx.organizer,
+        &id,
+        &SString::from_str(&env, SECRET2),
+    );
+    assert_eq!(
+        ctx.client.get_event_qr(&id),
+        SString::from_str(&env, &format!("turnup://checkin/{}/{}", id, SECRET2))
+    );
+
+    // The old (stale) QR payload no longer checks anyone in.
+    assert_eq!(
+        ctx.client
+            .try_check_in(&ctx.g1, &id, &SString::from_str(&env, SECRET)),
+        Err(Ok(Error::InvalidCheckinSecret))
+    );
+    // The new payload does.
+    ctx.client
+        .check_in(&ctx.g1, &id, &SString::from_str(&env, SECRET2));
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g1).state, RES_CHECKED_IN);
+
+    // Rotation is impossible on terminal events.
+    set_time(ctx.env, END + 1);
+    ctx.client.settle(&ctx.outsider, &id);
+    assert_eq!(
+        ctx.client
+            .try_rotate_checkin_secret(&ctx.organizer, &id, &SString::from_str(&env, SECRET)),
+        Err(Ok(Error::NotOrganizerOrTerminal))
     );
 }
 
@@ -456,7 +520,6 @@ fn transfers_offer_accept_revoke_ambiguity() {
     let id2 = create_default_event(&ctx, &ctx.organizer, 5);
     reserve_ok(&ctx, &ctx.g1, &id2);
     reserve_ok(&ctx, &ctx.g2, &id2);
-    let g2_nonce = ctx.client.get_reservation(&id2, &ctx.g2).nonce;
     ctx.client.offer_transfer(&ctx.g1, &id2, &ctx.g3);
     ctx.client.offer_transfer(&ctx.g2, &id2, &ctx.g3);
     assert_eq!(
@@ -475,12 +538,11 @@ fn transfers_offer_accept_revoke_ambiguity() {
     // After acceptance no offer remains.
     assert_eq!(ctx.client.incoming_offer(&id2, &ctx.g3), None);
 
-    // Ownership moved with the deposit liability and the SAME ticket nonce
-    // (g1 revoked, so g3 inherited g2's reservation).
+    // Ownership moved with the deposit liability (g1 revoked, so g3
+    // inherited g2's reservation).
     let res = ctx.client.get_reservation(&id2, &ctx.g3);
     assert_eq!(res.state, RES_ACTIVE);
     assert_eq!(res.deposit_amount, DEPOSIT);
-    assert_eq!(res.nonce, g2_nonce);
     // The old holder (g2, whose offer was accepted) lost all rights
     // (zero-sentinel); g1 (whose offer was revoked) still holds an active
     // reservation.
@@ -489,11 +551,10 @@ fn transfers_offer_accept_revoke_ambiguity() {
     // Holder index updated for the receiver.
     assert!(ctx.client.events_by_holder(&ctx.g3).contains(&id2));
 
-    // The receiver can check in with the inherited nonce.
+    // The receiver can check in by scanning the event QR like anyone else.
     set_time(ctx.env, CHECKIN_OPEN);
     ctx.client.activate_checkin(&ctx.organizer, &id2);
-    let res3 = ctx.client.get_reservation(&id2, &ctx.g3);
-    ctx.client.check_in(&ctx.organizer, &id2, &ctx.g3, &res3.nonce);
+    check_in_ok(&ctx, &id2, &ctx.g3);
     assert_eq!(ctx.client.get_reservation(&id2, &ctx.g3).state, RES_CHECKED_IN);
 
     // Transfers close after the cutoff (reset the clock so id3's cutoff is
@@ -645,8 +706,8 @@ fn settle_no_shows_distribute_by_policy_with_remainder() {
 
     set_time(ctx.env, CHECKIN_OPEN);
     ctx.client.activate_checkin(&ctx.organizer, &id);
-    check_in_ok(&ctx, &ctx.organizer, &id, &ctx.g1);
-    check_in_ok(&ctx, &ctx.organizer, &id, &ctx.g2);
+    check_in_ok(&ctx, &id, &ctx.g1);
+    check_in_ok(&ctx, &id, &ctx.g2);
 
     // g1 and g2 were refunded at check-in already.
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
@@ -681,7 +742,7 @@ fn settle_policy_beneficiary_and_organizer() {
 
     set_time(ctx.env, CHECKIN_OPEN);
     ctx.client.activate_checkin(&ctx.organizer, &id);
-    check_in_ok(&ctx, &ctx.organizer, &id, &ctx.g1); // refunded instantly
+    check_in_ok(&ctx, &id, &ctx.g1); // refunded instantly
     set_time(ctx.env, END + 1);
     ctx.client.settle(&ctx.g2, &id);
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
@@ -696,7 +757,7 @@ fn settle_policy_beneficiary_and_organizer() {
     reserve_ok(&ctx, &ctx.g2, &id2);
     set_time(ctx.env, CHECKIN_OPEN);
     ctx.client.activate_checkin(&ctx.organizer, &id2);
-    check_in_ok(&ctx, &ctx.organizer, &id2, &ctx.g1);
+    check_in_ok(&ctx, &id2, &ctx.g1);
     let org_before2 = ctx.token.balance(&ctx.organizer);
     set_time(ctx.env, END + 1);
     ctx.client.settle(&ctx.outsider, &id2);

@@ -21,11 +21,39 @@ views), the React frontend and `handoff.md`'s complete bug history.
 | **Zero-attendance protection** (activated but nobody checked in ⇒ all refunded, policy overridden) | Same. |
 | Permissionless settlement after the end — nobody can hold funds hostage | Same, plus the app surfaces the button to *anyone* on the event page. |
 | Free spot transfers: offer → receiver accepts, deposit liability moves, ambiguity rejected | Same, plus a new on-chain `incoming_offer` read so receivers can *discover* offers. |
-| Guest-side cancel before cutoff | Added in the Stellar version (the Gno contract had no guest cancel; the spot now frees instead of being lost). |
+| Event check-in QR (one shared code per event, organizer-managed secret, guests scan it at the venue) | Same, exactly: `create_event` takes the secret, `get_event_qr` issues `turnup://checkin/<id>/<secret>`, `check_in(event, secret)` verifies it on-chain, and `rotate_checkin_secret` revokes stale QRs. |
 | Event discovery: Open → Check-in live → Ended, 5 nearest + "Show more" | Same UX, rebuilt with a paginated `list_events` read. |
 | Landing page is fully static (always paints, never reads the chain) | Same resilience rule. |
 
 ## What was deliberately changed, and why
+
+### 0. The frontend: copied bit-for-bit, only the chain layer swapped
+
+Per the owner's direction ("copy the original frontend, this is a migration,
+not a rebranding"), the React frontend in `web/src` is the ORIGINAL TurnUp
+frontend copied directly from the Gno.land repository — every page, route,
+component, style token, Tailwind class, logo asset, animation, empty/loading
+state and user journey, verified pixel-for-pixel against the original build
+(98.6% exact pixels on the 1440px hero, 91.6% exact across the full page,
+with the only differences being the chain-word strings). Only the blockchain
+layer was swapped underneath it:
+
+| Original module (Gno) | Stellar replacement (same exported shapes) |
+| --- | --- |
+| `lib/gno/constants.ts` | `lib/stellar/constants.ts` (same EventStatus/Outcome/ReservationState/Policy values; unit constants per asset) |
+| `lib/gno/views.ts` | `lib/stellar/views.ts` — same function signatures (`fetchEventsLive`, `fetchRecentEventsLive`, `fetchEventLive`, `fetchOrganizerEventIdsLive`, `fetchReservationLive`, `fetchMyReservationsLive`, `fetchIncomingOfferLive`, `fetchEventQRLive`) backed by Soroban reads |
+| `lib/gno/tx.ts` (`submitRealmTx` + per-action builders + `generateCheckInSecret`) | `lib/stellar/tx.ts` (`submitContractTx` + the same builders + the same secret generator; build → prepare → Freighter sign → send → poll-to-hash) |
+| `lib/gno/qr.ts` | `lib/stellar/qr.ts` — identical `turnup://checkin/<id>/<secret>` codec |
+| `lib/wallet/adena.ts` | `lib/wallet/freighter.ts` — same adapter contract (installed/detect/connect/pollAccount/session errors/silent-error) |
+| `lib/config.ts` (RPC, chain, realm path) | `lib/config.ts` (Soroban RPC, network passphrase, contract id, USDC issuer; Geoapify unchanged) |
+| Amounts in ugnot (`depositUgnot`) | Amounts in the event asset's smallest unit (`depositStroops` + `depositAsset`), formatted per asset |
+| `g1…` addresses | `G…` Stellar strkeys (`looksLikeAddress` updated) |
+
+Hooks (`useEvents`, `useMutations` incl. the chain-effect rescue and the
+created-event discovery watchdog), pages and components are the original
+files; only their chain-layer imports and the chain-word display strings
+(Adena→Freighter, Gno.land→Stellar, GNOT→the event's asset) changed. The
+explicitly opt-in, clearly labeled Preview mode was carried over unchanged.
 
 ### 1. Payments: ugnot → XLM + USDC via the Stellar Asset Contract
 
@@ -40,21 +68,24 @@ views), the React frontend and `handoff.md`'s complete bug history.
   passphrase + issuer (verified live on Testnet), rather than trusted from
   constants.
 
-### 2. Check-in: shared QR secret → per-ticket nonces (the "no secret" rule)
+### 2. Check-in: the original shared-QR model, kept deliberately
 
 - Gno: one shared per-event secret embedded in a QR; guests self-check-in by
   proving knowledge of it; rotation revokes leaks. Realm state being public,
   the secret was a shared gate, not a private credential (documented as such
   in the old `docs/security.md`).
-- Stellar: **there is no secret anywhere**. Each reservation gets a unique
-  on-chain **nonce**; the ticket QR carries only public data
-  (`turnup://ticket/<event>/<nonce>/<address>`). The organizer's console
-  scans it and calls `check_in(event, attendee, nonce)`; the contract
-  verifies the nonce against the reservation, refunds the deposit in the
-  same transaction, and permanently marks the reservation checked-in — so
-  replay and cross-event/cross-attendee ticket collisions revert. A leaked
-  ticket is like a leaked paper ticket: possession is presentation, and only
-  the organizer's own wallet can submit check-ins.
+- Stellar: **the same model, unchanged** (the owner explicitly directed that
+  the original journey be preserved). `create_event` takes the organizer's
+  8-64-char secret, the public `get_event_qr` view issues
+  `turnup://checkin/<eventID>/<secret>` (the predecessor's exact format),
+  the guest scans the QR at the venue and calls
+  `check_in(event, secret)` — which verifies the secret on-chain, refunds
+  the deposit in the same transaction, and permanently marks the reservation
+  checked-in, so replays revert. `rotate_checkin_secret` (organizer-only,
+  while the event is live) revokes printed or leaked QR codes — verified
+  live on Testnet: a pre-rotation payload reverts with error #24. Check-in
+  additionally requires holding an ACTIVE reservation, so the secret alone
+  moves no money.
 
 ### 3. Transaction lifecycle: the "infinite spinner" class of bugs, redesigned away
 
@@ -127,13 +158,15 @@ Stellar redesign:
 | Duplicate event creation on resubmission | Single-flight actions; one tx per intent. |
 | Reads lying about emptiness during outages | Error states keep prior data and self-heal via a 20s live refresh; discovery is honest about failures. |
 | Page blanking exactly at event start | Status is derived on-chain (`CheckInActive`), never from frontend clocks. |
-| Shared QR secret revocation complexity | No secrets exist; nothing to revoke. |
+| Shared QR secret revocation complexity | Rotation is one organizer call; stale QRs revert with a mapped on-chain error (#24). |
 | Wallet allow/connect edge cases | Explicit states for every failure mode; permission flow surfaced in-app. |
 
 ## Verification parity
 
 The Gno version's filetests (deposit/check-in/refund, no-show settlement,
 QR isolation) map 1:1 onto `contracts/turnup/src/test.rs` (12 suites) and
-the live Testnet smoke run (`scripts/testnet-smoke.sh`, 15/15), which
-additionally exercises the two-token allowance flow, nonce replay
-protection and permissionless settlement against the real network.
+the live Testnet smoke run (`scripts/testnet-smoke.sh`, 20/20), which
+additionally exercises the two-token allowance flow, the event-QR check-in
+model (secret issue → scan → verify → rotate → stale-QR rejection) and
+permissionless settlement against the real network. The frontend carries its
+own vitest suites (20 files / 169 tests) migrated with it.

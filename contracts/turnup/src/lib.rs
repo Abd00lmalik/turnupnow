@@ -31,9 +31,12 @@
 //! - **Instant check-in refund**: `check_in` refunds the deposit in the same
 //!   transaction, and a reservation can never be checked in twice (replay
 //!   protection).
-//! - **Ticket nonces**: every reservation gets a unique nonce; `check_in`
-//!   verifies the scanned ticket's nonce against the on-chain reservation, so
-//!   QR payloads cannot be replayed across events or attendees.
+//! - **Event check-in QR**: the organizer sets a high-entropy check-in secret
+//!   at creation (and may rotate it while the event is live); the public
+//!   `get_event_qr` view issues the payload
+//!   `turnup://checkin/<eventID>/<secret>`, and `check_in` verifies the
+//!   scanned secret on-chain - exactly the QR model of the Gno.land
+//!   predecessor (guests scan the event QR at the venue).
 //!
 //! ## Design notes
 //!
@@ -45,12 +48,12 @@
 //! - Deterministic accounting: holder order is a `Vec` (never a map
 //!   iteration), and indivisible remainders go one-by-one to the earliest
 //!   holders/attendees, mirroring the audited Gno.land predecessor rules.
-//! - This contract holds no secrets: ticket QR payloads contain only public
-//!   data (event id, reservation nonce, attendee address).
+//! - This contract holds no long-term secrets beyond the per-event check-in
+//!   secret, which the organizer may rotate at any time before settlement.
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, String,
-    Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env,
+    FromVal, String, Symbol, Vec,
 };
 
 #[cfg(test)]
@@ -93,7 +96,6 @@ const ATTENDEES: Symbol = symbol_short!("ATTENDEES"); // (ATTENDEES, id) -> Vec<
 const ORG_INDEX: Symbol = symbol_short!("ORGIDX"); // (ORGIDX, addr) -> Vec<u32>
 const HOLDER_INDEX: Symbol = symbol_short!("HOLDIDX"); // (HOLDIDX, addr) -> Vec<u32>
 const EVENT_COUNT: Symbol = symbol_short!("EVCOUNT"); // instance u32
-const NONCE: Symbol = symbol_short!("NONCE"); // instance u64
 
 // TTL maintenance: keep persistent entries alive ~10 months at 5s per ledger.
 const TTL_THRESHOLD: u32 = 1024;
@@ -124,6 +126,10 @@ pub struct Event {
     pub policy: u32,
     pub beneficiary: Option<Address>,
     pub bond_amount: i128,
+    /// Organizer-managed check-in secret (>= 8 chars). The event QR payload
+    /// is `turnup://checkin/<id>/<secret>`; `check_in` verifies it on-chain.
+    /// Rotatable via `rotate_checkin_secret` while the event is live.
+    pub checkin_secret: String,
     // Lifecycle.
     pub status: u32,
     pub outcome: u32,
@@ -135,8 +141,7 @@ pub struct Event {
 
 /// One wallet's spot in one event. Exactly one deposit liability of
 /// `deposit_amount` (smallest units of `deposit_asset`) is attached while
-/// `state == RES_ACTIVE`. `nonce` uniquely identifies this reservation for
-/// ticket QR binding and replay protection.
+/// `state == RES_ACTIVE`.
 #[contracttype]
 pub struct Reservation {
     pub holder: Address,
@@ -145,7 +150,6 @@ pub struct Reservation {
     pub offered_to: Option<Address>,
     pub created_at: u64,
     pub checkedin_at: u64,
-    pub nonce: u64,
 }
 
 /// Display-safe snapshot of one event returned by `get_event` / `list_events`.
@@ -176,7 +180,8 @@ pub struct EventView {
 }
 
 /// Display-safe snapshot of one wallet's reservation (zero-sentinel when the
-/// wallet holds no reservation for the event: `state == 0`).
+/// wallet holds no reservation for the event: `state == 0`). Same five
+/// fields as the Gno.land predecessor's ReservationView.
 #[contracttype]
 pub struct ReservationView {
     pub state: u32,
@@ -184,7 +189,6 @@ pub struct ReservationView {
     pub offered_to: Option<Address>,
     pub created_at: u64,
     pub checkedin_at: u64,
-    pub nonce: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +224,7 @@ pub enum Error {
     CheckinNotActive = 21,
     EventEnded = 22,
     CheckinNotOpenYet = 23,
-    InvalidTicketNonce = 24,
+    InvalidCheckinSecret = 24,
     OnlyOrganizer = 25,
     CannotActivateFromState = 26,
     // Terminal states.
@@ -235,6 +239,8 @@ pub enum Error {
     AmbiguousOffer = 34,
     // Details update.
     NotOrganizerOrTerminal = 35,
+    // Check-in secret.
+    CheckinSecretInvalid = 36,
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +260,9 @@ impl TurnUp {
     /// deposit asset) as a good-faith bond. Time parameters are unix
     /// seconds; validation requires `now < reservation_cutoff <= checkin_open
     /// < end_time` and `0 < event_time <= end_time`. `beneficiary` must be
-    /// `Some` only for `POLICY_BENEFICIARY`. Returns the new event id.
+    /// `Some` only for `POLICY_BENEFICIARY`. `checkin_secret` (>= 8 chars) is
+    /// the organizer-chosen secret embedded in the event's check-in QR
+    /// (rotatable later via `rotate_checkin_secret`). Returns the new event id.
     #[allow(clippy::too_many_arguments)]
     pub fn create_event(
         env: Env,
@@ -273,6 +281,7 @@ impl TurnUp {
         policy: u32,
         beneficiary: Option<Address>,
         bond_amount: i128,
+        checkin_secret: String,
     ) -> Result<u32, Error> {
         organizer.require_auth();
 
@@ -321,6 +330,9 @@ impl TurnUp {
         if bond_amount < 0 {
             return Err(Error::BondInvalid);
         }
+        if checkin_secret.len() < 8 || checkin_secret.len() > 64 {
+            return Err(Error::CheckinSecretInvalid);
+        }
         // Aggregate accounting must never overflow i128.
         if (capacity as i128)
             .checked_mul(deposit_amount)
@@ -355,6 +367,7 @@ impl TurnUp {
             policy,
             beneficiary,
             bond_amount,
+            checkin_secret: checkin_secret.clone(),
             status: STATUS_OPEN,
             outcome: OUTCOME_NONE,
             locked: false,
@@ -429,9 +442,8 @@ impl TurnUp {
     }
 
     /// Reserve one spot. The guest escrows exactly `deposit_amount` of the
-    /// event's deposit asset. Returns the reservation's unique nonce (used in
-    /// the ticket QR payload).
-    pub fn reserve(env: Env, guest: Address, event_id: u32) -> Result<u64, Error> {
+    /// event's deposit asset.
+    pub fn reserve(env: Env, guest: Address, event_id: u32) -> Result<(), Error> {
         guest.require_auth();
 
         let now = env.ledger().timestamp();
@@ -460,7 +472,6 @@ impl TurnUp {
             &ev.deposit_amount,
         );
 
-        let nonce = next_nonce(&env);
         let res = Reservation {
             holder: guest.clone(),
             deposit_amount: ev.deposit_amount,
@@ -468,7 +479,6 @@ impl TurnUp {
             offered_to: None,
             created_at: now,
             checkedin_at: 0,
-            nonce,
         };
         put_reservation(&env, event_id, &guest, &res);
 
@@ -483,43 +493,6 @@ impl TurnUp {
 
         env.events()
             .publish((EVENT_TOPIC, event_id, RESERVE_TOPIC), guest);
-        Ok(nonce)
-    }
-
-    /// Cancel an active reservation before the reservation cutoff. The
-    /// deposit is refunded and the spot is freed.
-    pub fn cancel_reservation(env: Env, guest: Address, event_id: u32) -> Result<(), Error> {
-        guest.require_auth();
-
-        let now = env.ledger().timestamp();
-        let mut ev = get_event(&env, event_id)?;
-        if ev.status != STATUS_OPEN {
-            return Err(Error::NotOpenForReservations);
-        }
-        if now > ev.reservation_cutoff {
-            return Err(Error::CutoffPassed);
-        }
-        let mut res = get_reservation(&env, event_id, &guest).ok_or(Error::NoReservation)?;
-        if res.state != RES_ACTIVE {
-            return Err(Error::ReservationNotActive);
-        }
-
-        res.state = RES_REFUNDED;
-        res.offered_to = None;
-        put_reservation(&env, event_id, &guest, &res);
-
-        ev.reserved_count = ev.reserved_count.saturating_sub(1);
-        put_event(&env, &ev);
-
-        // Refund the deposit.
-        token::TokenClient::new(&env, &ev.deposit_asset).transfer(
-            &env.current_contract_address(),
-            &guest,
-            &res.deposit_amount,
-        );
-
-        env.events()
-            .publish((EVENT_TOPIC, event_id, CANCEL_TOPIC), guest);
         Ok(())
     }
 
@@ -670,64 +643,91 @@ impl TurnUp {
         Ok(())
     }
 
-    /// Record attendance for `attendee` and refund their deposit immediately,
-    /// in the same transaction. Called by the organizer (the check-in console
-    /// scans the guest's unique ticket QR: event id + reservation nonce +
-    /// attendee address — no secrets involved).
+    /// Record attendance for the GUEST who scanned the event's check-in QR
+    /// (payload `turnup://checkin/<eventID>/<secret>`, issued by the public
+    /// `get_event_qr` view) and refund their deposit immediately, in the same
+    /// transaction. This mirrors the Gno.land predecessor's CheckIn exactly:
+    /// the organizer displays the event QR at the venue, guests scan it and
+    /// check themselves in.
     ///
     /// Guards, verified on-chain regardless of any frontend behaviour:
-    ///   - the caller is the organizer (and authorized),
+    ///   - the caller is the guest (and authorized),
     ///   - check-in is active and the event has not ended,
-    ///   - the attendee holds an active reservation,
-    ///   - the ticket nonce matches the reservation (no cross-event or
-    ///     cross-attendee collision, no stale QR),
+    ///   - the guest holds an active reservation,
+    ///   - the scanned secret matches the event's current secret (no stale
+    ///     QR after a rotation),
     ///   - the reservation has not already been checked in (no replay).
     pub fn check_in(
         env: Env,
-        organizer: Address,
+        guest: Address,
         event_id: u32,
-        attendee: Address,
-        ticket_nonce: u64,
+        secret: String,
     ) -> Result<(), Error> {
-        organizer.require_auth();
+        guest.require_auth();
 
         let now = env.ledger().timestamp();
         let mut ev = get_event(&env, event_id)?;
-        if ev.organizer != organizer {
-            return Err(Error::OnlyOrganizer);
-        }
         if ev.status != STATUS_CHECKIN_ACTIVE {
             return Err(Error::CheckinNotActive);
         }
         if now >= ev.end_time {
             return Err(Error::EventEnded);
         }
-        let mut res = get_reservation(&env, event_id, &attendee).ok_or(Error::NoReservation)?;
+        let mut res = get_reservation(&env, event_id, &guest).ok_or(Error::NoReservation)?;
         if res.state != RES_ACTIVE {
             return Err(Error::ReservationNotActive);
         }
-        if res.nonce != ticket_nonce {
-            return Err(Error::InvalidTicketNonce);
+        if secret != ev.checkin_secret {
+            return Err(Error::InvalidCheckinSecret);
         }
 
         // Mark first (no double payout possible), then refund.
         res.state = RES_CHECKED_IN;
         res.checkedin_at = now;
         res.offered_to = None;
-        put_reservation(&env, event_id, &attendee, &res);
+        put_reservation(&env, event_id, &guest, &res);
 
         let mut attendees = get_attendees(&env, event_id);
-        attendees.push_back(attendee.clone());
+        attendees.push_back(guest.clone());
         put_attendees(&env, event_id, &attendees);
 
         ev.checkedin_count += 1;
         put_event(&env, &ev);
 
         token::TokenClient::new(&env, &ev.deposit_asset)
-            .transfer(&env.current_contract_address(), &attendee, &res.deposit_amount);
+            .transfer(&env.current_contract_address(), &guest, &res.deposit_amount);
 
         env.events()
-            .publish((EVENT_TOPIC, event_id, CHECKIN_TOPIC), attendee);
+            .publish((EVENT_TOPIC, event_id, CHECKIN_TOPIC), guest);
+        Ok(())
+    }
+
+    /// Rotate the event's check-in secret (invalidates previously printed or
+    /// leaked QR codes). Organizer only, while the event is not terminal.
+    pub fn rotate_checkin_secret(
+        env: Env,
+        organizer: Address,
+        event_id: u32,
+        new_secret: String,
+    ) -> Result<(), Error> {
+        organizer.require_auth();
+
+        if new_secret.len() < 8 || new_secret.len() > 64 {
+            return Err(Error::CheckinSecretInvalid);
+        }
+        let mut ev = get_event(&env, event_id)?;
+        if ev.organizer != organizer {
+            return Err(Error::OnlyOrganizer);
+        }
+        if ev.status != STATUS_OPEN && ev.status != STATUS_CHECKIN_ACTIVE {
+            return Err(Error::NotOrganizerOrTerminal);
+        }
+
+        ev.checkin_secret = new_secret;
+        put_event(&env, &ev);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, UPDATE_TOPIC), organizer);
         Ok(())
     }
 
@@ -910,7 +910,6 @@ impl TurnUp {
                     offered_to: r.offered_to,
                     created_at: r.created_at,
                     checkedin_at: r.checkedin_at,
-                    nonce: r.nonce,
                 }
             }
             None => ReservationView {
@@ -919,7 +918,6 @@ impl TurnUp {
                 offered_to: None,
                 created_at: 0,
                 checkedin_at: 0,
-                nonce: 0,
             },
         }
     }
@@ -955,6 +953,42 @@ impl TurnUp {
             }
         }
         None
+    }
+
+    /// The event's check-in QR payload, exactly in the Gno.land predecessor's
+    /// format: `turnup://checkin/<eventID>/<secret>`. `Error::EventNotFound`
+    /// for unknown ids. Displayed by the organizer at the venue and scanned
+    /// by guests; `check_in` verifies the secret on-chain.
+    pub fn get_event_qr(env: Env, event_id: u32) -> Result<String, Error> {
+        let ev = get_event_internal(&env, event_id)?;
+        /* Build "turnup://checkin/<id>/<secret>" in a fixed stack buffer
+           (allocation-free; creation caps the secret at 64 bytes). */
+        let secret_len = ev.checkin_secret.len() as usize;
+        if secret_len > 64 {
+            return Err(Error::CheckinSecretInvalid);
+        }
+        let mut buf = [0u8; 17 + 10 + 1 + 64];
+        buf[..17].copy_from_slice(b"turnup://checkin/");
+        let mut pos = 17;
+        /* u32 id rendered as decimal digits. */
+        let mut digits = [0u8; 10];
+        let mut i = digits.len();
+        let mut n = ev.id;
+        loop {
+            i -= 1;
+            digits[i] = b'0' + ((n % 10) as u8);
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        buf[pos..pos + (digits.len() - i)].copy_from_slice(&digits[i..]);
+        pos += digits.len() - i;
+        buf[pos] = b'/';
+        pos += 1;
+        ev.checkin_secret.copy_into_slice(&mut buf[pos..pos + secret_len]);
+        pos += secret_len;
+        Ok(String::from_bytes(&env, &buf[..pos]))
     }
 }
 
@@ -1054,12 +1088,6 @@ fn push_index(env: &Env, index: &Symbol, wallet: &Address, event_id: u32) {
     env.storage()
         .persistent()
         .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-}
-
-fn next_nonce(env: &Env) -> u64 {
-    let n: u64 = env.storage().instance().get(&NONCE).unwrap_or(0u64) + 1;
-    env.storage().instance().set(&NONCE, &n);
-    n
 }
 
 fn bump_instance_ttl(env: &Env) {

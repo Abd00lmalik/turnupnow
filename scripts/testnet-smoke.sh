@@ -2,9 +2,12 @@
 # =============================================================================
 # TurnUp — Testnet full-lifecycle smoke test.
 #
-# Drives the REAL deployed contract through the complete product flow:
-#   create (bond escrow) -> approve -> reserve x2 -> activate check-in
-#   -> check-in (instant refund) -> settle (no-show distribution)
+# Drives the REAL deployed contract through the complete product flow
+# (the original Gno.land journey, guest-scanned event QR):
+#   create (bond escrow + check-in secret) -> get_event_qr -> approve
+#   -> reserve x2 -> activate check-in -> wrong-secret rejected
+#   -> check-in by secret (instant refund) -> replay rejected
+#   -> rotate secret (stale QR rejected) -> settle (no-show distribution)
 #
 # Keys are read from environment variables ONLY — never hardcode secrets:
 #   export TURNUP_CONTRACT_ID="C..."
@@ -88,7 +91,7 @@ for a in "$DEPLOYER" "$GUEST" "$NOSHOW"; do
   echo "  funded: ${a:0:12}…"
 done
 
-echo "== 1. create_event (bond escrow) =="
+echo "== 1. create_event (bond escrow + check-in secret) =="
 # Approve the contract as spender for the bond first (the frontend batches
 # approve + create into ONE transaction; the CLI does it in two — the
 # on-chain path is identical).
@@ -98,6 +101,8 @@ ok "organizer bond allowance approved (2 XLM)"
 NOW=$(date +%s)
 CUTOFF=$((NOW+120)); CHECKIN_OPEN=$((NOW+135)); EVENT_TIME=$((NOW+150)); END=$((NOW+210))
 NAME="TurnUp Smoke $(date -u +%H:%M:%S)"
+SECRET1="tu-smoke-secret-1"
+SECRET2="tu-smoke-secret-2"
 ORG_BEFORE=$(readjson "$DEPLOYER_SECRET" "$XLM_SAC" balance --id "$DEPLOYER" | tr -dc '0-9')
 CREATE=$(readjson "$DEPLOYER_SECRET" "$CONTRACT_ID" create_event \
   --organizer "$DEPLOYER" \
@@ -105,10 +110,19 @@ CREATE=$(readjson "$DEPLOYER_SECRET" "$CONTRACT_ID" create_event \
   --event-time "$EVENT_TIME" --location "Kano, Nigeria" --online-details=" " \
   --deposit-asset "$XLM_SAC" --deposit-amount 10000000 --capacity 5 \
   --reservation-cutoff "$CUTOFF" --checkin-open "$CHECKIN_OPEN" --end-time "$END" \
-  --policy 1 --bond-amount 20000000)
+  --policy 1 --bond-amount 20000000 --checkin-secret "$SECRET1")
 EVENT_ID=$(echo "$CREATE" | tr -dc '0-9')
 echo "  event id: $EVENT_ID (cutoff $CUTOFF, checkin $CHECKIN_OPEN, end $END)"
 if [ -n "$EVENT_ID" ] && [ "$EVENT_ID" -gt 0 ]; then ok "created event #$EVENT_ID with 2 XLM bond"; else bad "create_event returned: $CREATE"; exit 1; fi
+
+# The public get_event_qr view issues the predecessor's exact payload format.
+QR=$(readjson "$DEPLOYER_SECRET" "$CONTRACT_ID" get_event_qr --event-id "$EVENT_ID")
+QRC=$(echo "$QR" | tr -d '"')
+if [ "$QRC" = "turnup://checkin/$EVENT_ID/$SECRET1" ]; then
+  ok "get_event_qr issues turnup://checkin/$EVENT_ID/$SECRET1"
+else
+  bad "get_event_qr returned: $QR"
+fi
 
 ORG_AFTER_CREATE=$(readjson "$DEPLOYER_SECRET" "$XLM_SAC" balance --id "$DEPLOYER" | tr -dc '0-9')
 if [ "$ORG_AFTER_CREATE" -lt "$ORG_BEFORE" ]; then
@@ -117,16 +131,18 @@ else
   bad "bond not escrowed ($ORG_BEFORE -> $ORG_AFTER_CREATE)"
 fi
 
-echo "== 2. approve + reserve x2 =="
+echo "== 2. approve + reserve x2 (one reservation per wallet) =="
 GUEST_BEFORE=$(readjson "$GUEST_SECRET" "$XLM_SAC" balance --id "$GUEST" | tr -dc '0-9')
 invoke "$GUEST_SECRET" "$XLM_SAC" approve --from "$GUEST" --spender "$CONTRACT_ID" --amount 10000000 --live-until-ledger "$LIVE_UNTIL" >/dev/null
-N1=$(invoke "$GUEST_SECRET" "$CONTRACT_ID" reserve --guest "$GUEST" --event-id "$EVENT_ID" | tr -dc '0-9')
+invoke "$GUEST_SECRET" "$CONTRACT_ID" reserve --guest "$GUEST" --event-id "$EVENT_ID" >/dev/null
 invoke "$NOSHOW_SECRET" "$XLM_SAC" approve --from "$NOSHOW" --spender "$CONTRACT_ID" --amount 10000000 --live-until-ledger "$LIVE_UNTIL" >/dev/null
-N2=$(invoke "$NOSHOW_SECRET" "$CONTRACT_ID" reserve --guest "$NOSHOW" --event-id "$EVENT_ID" | tr -dc '0-9')
-if [ -n "$N1" ] && [ "$N1" -gt 0 ] && [ "$N1" != "$N2" ]; then
-  ok "reservations created (unique ticket nonces $N1, $N2)"
+invoke "$NOSHOW_SECRET" "$CONTRACT_ID" reserve --guest "$NOSHOW" --event-id "$EVENT_ID" >/dev/null
+R1=$(readjson "$GUEST_SECRET" "$CONTRACT_ID" get_reservation --event-id "$EVENT_ID" --wallet "$GUEST" | python3 -c "import json,sys; print(json.load(sys.stdin)['state'])" 2>/dev/null)
+R2=$(readjson "$NOSHOW_SECRET" "$CONTRACT_ID" get_reservation --event-id "$EVENT_ID" --wallet "$NOSHOW" | python3 -c "import json,sys; print(json.load(sys.stdin)['state'])" 2>/dev/null)
+if [ "$R1" = "1" ] && [ "$R2" = "1" ]; then
+  ok "reservations created (both guests ACTIVE)"
 else
-  bad "reserve returned: $N1 / $N2"
+  bad "reservation states: $R1 / $R2 (expected 1 / 1)"
 fi
 
 GUEST_AFTER_RESERVE=$(readjson "$GUEST_SECRET" "$XLM_SAC" balance --id "$GUEST" | tr -dc '0-9')
@@ -151,15 +167,19 @@ if [ "$STATUS" = "2" ]; then ok "status == CHECKIN_ACTIVE"; else bad "status: '$
 NO_AUTH=$(try_invoke "$GUEST_SECRET" "$CONTRACT_ID" activate_checkin --organizer "$GUEST" --event-id "$EVENT_ID")
 if echo "$NO_AUTH" | grep -qiE "error.*#25|auth"; then ok "non-organizer activation rejected"; else bad "outsider activated?! ($NO_AUTH)"; fi
 
-echo "== 5. check-in (instant refund) =="
-NONCE=$(readjson "$DEPLOYER_SECRET" "$CONTRACT_ID" get_reservation --event-id "$EVENT_ID" --wallet "$GUEST" | python3 -c "import json,sys; print(json.load(sys.stdin)['nonce'])" 2>/dev/null)
-echo "  guest ticket nonce: $NONCE"
-BADNONCE=$(try_invoke "$DEPLOYER_SECRET" "$CONTRACT_ID" check_in --organizer "$DEPLOYER" --event-id "$EVENT_ID" --attendee "$GUEST" --ticket-nonce 999999)
-if echo "$BADNONCE" | grep -qE "#24|error"; then ok "wrong-nonce ticket rejected on-chain (#24)"; else bad "wrong nonce accepted?! ($BADNONCE)"; fi
-invoke "$DEPLOYER_SECRET" "$CONTRACT_ID" check_in --organizer "$DEPLOYER" --event-id "$EVENT_ID" --attendee "$GUEST" --ticket-nonce "$NONCE" >/dev/null
-ok "guest checked in"
-REPLAY=$(try_invoke "$DEPLOYER_SECRET" "$CONTRACT_ID" check_in --organizer "$DEPLOYER" --event-id "$EVENT_ID" --attendee "$GUEST" --ticket-nonce "$NONCE")
-if echo "$REPLAY" | grep -qE "error"; then ok "ticket replay rejected on-chain"; else bad "replay accepted?!"; fi
+echo "== 5. check-in by scanning the event QR (instant refund) =="
+# A wallet without a reservation cannot check in even with the right secret.
+NO_RES=$(try_invoke "$DEPLOYER_SECRET" "$CONTRACT_ID" check_in --guest "$DEPLOYER" --event-id "$EVENT_ID" --secret "$SECRET1")
+if echo "$NO_RES" | grep -qE "#19|error"; then ok "check-in without a reservation rejected"; else bad "no-reservation check-in accepted?! ($NO_RES)"; fi
+
+# Wrong secret (a stale or forged QR payload).
+BADSECRET=$(try_invoke "$GUEST_SECRET" "$CONTRACT_ID" check_in --guest "$GUEST" --event-id "$EVENT_ID" --secret tu-wrong-secret)
+if echo "$BADSECRET" | grep -qE "#24|error"; then ok "wrong-secret QR rejected on-chain (#24)"; else bad "wrong secret accepted?! ($BADSECRET)"; fi
+
+invoke "$GUEST_SECRET" "$CONTRACT_ID" check_in --guest "$GUEST" --event-id "$EVENT_ID" --secret "$SECRET1" >/dev/null
+ok "guest checked in by scanning the event QR"
+REPLAY=$(try_invoke "$GUEST_SECRET" "$CONTRACT_ID" check_in --guest "$GUEST" --event-id "$EVENT_ID" --secret "$SECRET1")
+if echo "$REPLAY" | grep -qE "error"; then ok "check-in replay rejected on-chain"; else bad "replay accepted?!"; fi
 GUEST_AFTER_CI=$(readjson "$GUEST_SECRET" "$XLM_SAC" balance --id "$GUEST" | tr -dc '0-9')
 # The deposit is refunded minus the guest's own network fees (approve + reserve
 # txs); anything within FEE_SLACK of the pre-reserve balance proves the refund.
@@ -170,7 +190,21 @@ else
   bad "guest balance after check-in: $GUEST_AFTER_CI (expected ~$GUEST_BEFORE within $FEE_SLACK)"
 fi
 
-echo "== 6. settle (permissionless, by the no-show) =="
+echo "== 6. rotate the check-in secret (stale QR invalidated) =="
+NO_ROT=$(try_invoke "$GUEST_SECRET" "$CONTRACT_ID" rotate_checkin_secret --organizer "$GUEST" --event-id "$EVENT_ID" --new-secret "$SECRET2")
+if echo "$NO_ROT" | grep -qE "#25|error"; then ok "non-organizer rotation rejected"; else bad "outsider rotated the secret?! ($NO_ROT)"; fi
+invoke "$DEPLOYER_SECRET" "$CONTRACT_ID" rotate_checkin_secret --organizer "$DEPLOYER" --event-id "$EVENT_ID" --new-secret "$SECRET2" >/dev/null
+QR2=$(readjson "$DEPLOYER_SECRET" "$CONTRACT_ID" get_event_qr --event-id "$EVENT_ID")
+QRC2=$(echo "$QR2" | tr -d '"')
+if [ "$QRC2" = "turnup://checkin/$EVENT_ID/$SECRET2" ]; then
+  ok "QR payload follows the rotation (turnup://checkin/$EVENT_ID/$SECRET2)"
+else
+  bad "get_event_qr after rotation: $QR2"
+fi
+STALE=$(try_invoke "$NOSHOW_SECRET" "$CONTRACT_ID" check_in --guest "$NOSHOW" --event-id "$EVENT_ID" --secret "$SECRET1")
+if echo "$STALE" | grep -qE "#24|error"; then ok "stale (pre-rotation) QR rejected on-chain (#24)"; else bad "stale secret accepted?! ($STALE)"; fi
+
+echo "== 7. settle (permissionless, by the no-show) =="
 WAIT2=$((END - $(date +%s) + 15))
 if [ "$WAIT2" -gt 0 ]; then echo "  waiting ${WAIT2}s for the event to end…"; sleep "$WAIT2"; fi
 invoke "$NOSHOW_SECRET" "$CONTRACT_ID" settle --caller "$NOSHOW" --event-id "$EVENT_ID" >/dev/null
@@ -194,7 +228,7 @@ else
   bad "organizer balance after settle: $ORG_FINAL (expected > $ORG_AFTER_CREATE)"
 fi
 
-echo "== 7. real tx hashes (Horizon, newest first) =="
+echo "== 8. real tx hashes (Horizon, newest first) =="
 curl -s --max-time 20 "https://horizon-testnet.stellar.org/accounts/$DEPLOYER/transactions?order=desc&limit=15" \
   | python3 -c "import json,sys; [print(' ', t['hash']) for t in json.load(sys.stdin)['_embedded']['records']]" 2>/dev/null | head -15
 

@@ -1,83 +1,87 @@
-/**
- * App shell: routing for the marketing landing page and the on-chain app.
- */
-import { BrowserRouter, Route, Routes, Outlet } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { WalletProvider } from "./wallet/WalletContext";
-import { TxProvider } from "./lib/tx";
-import { Nav } from "./components/Nav";
-import { TxOverlay } from "./components/TxOverlay";
-import { Landing } from "./pages/Landing";
-import { Explore } from "./pages/Explore";
-import { EventDetail } from "./pages/EventDetail";
-import { CreateEvent } from "./pages/CreateEvent";
-import { Organizer } from "./pages/Organizer";
-import { MyTickets } from "./pages/MyTickets";
-import { Profile } from "./pages/Profile";
-import { HAS_CONTRACT } from "./lib/stellar/config";
-import { EmptyState } from "./components/ui";
+import { lazy, Suspense } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
+import { LandingPage } from "@/features/landing/LandingPage";
+import { DesignSystemPage } from "@/features/DesignSystemPage";
+import { NotFoundPage } from "@/features/NotFoundPage";
+import { AppProvider } from "@/lib/wallet/WalletProvider";
+import { PreviewProvider } from "@/lib/preview/PreviewProvider";
+import { Spinner } from "@/components/ui/Spinner";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      refetchOnWindowFocus: true,
-      staleTime: 15_000,
-    },
-  },
-});
+/* App routes are code-split so the landing page ships as a small bundle. */
+const AppShell = lazy(() =>
+  import("@/components/app/AppShell").then((m) => ({ default: m.AppShell })),
+);
+const HomePage = lazy(() =>
+  import("@/features/home/HomePage").then((m) => ({ default: m.HomePage })),
+);
+const ExplorePage = lazy(() =>
+  import("@/features/explore/ExplorePage").then((m) => ({ default: m.ExplorePage })),
+);
+const MySpotsPage = lazy(() =>
+  import("@/features/myspots/MySpotsPage").then((m) => ({ default: m.MySpotsPage })),
+);
+const DashboardPage = lazy(() =>
+  import("@/features/dashboard/DashboardPage").then((m) => ({ default: m.DashboardPage })),
+);
+const ProfilePage = lazy(() =>
+  import("@/features/profile/ProfilePage").then((m) => ({ default: m.ProfilePage })),
+);
+const ScanPage = lazy(() =>
+  import("@/features/scan/ScanPage").then((m) => ({ default: m.ScanPage })),
+);
+const CreateEventPage = lazy(() =>
+  import("@/features/create/CreateEventPage").then((m) => ({ default: m.CreateEventPage })),
+);
+const EventDetailPage = lazy(() =>
+  import("@/features/event/EventDetailPage").then((m) => ({ default: m.EventDetailPage })),
+);
+const ManageEventPage = lazy(() =>
+  import("@/features/event/ManageEventPage").then((m) => ({ default: m.ManageEventPage })),
+);
 
-function AppLayout() {
+function RouteFallback() {
   return (
-    <>
-      <Nav />
-      <main className="shell app-main">
-        {HAS_CONTRACT ? (
-          <Outlet />
-        ) : (
-          <EmptyState>
-            This deployment has no <span className="mono">VITE_TURNUP_CONTRACT_ID</span>{" "}
-            configured yet. Set the environment variable (see the repo README)
-            and rebuild.
-          </EmptyState>
-        )}
-      </main>
-      <TxOverlay />
-    </>
+    <div className="flex min-h-[50dvh] items-center justify-center" role="status" aria-label="Loading">
+      <Spinner size={28} className="text-accent-strong" />
+    </div>
   );
 }
 
-export default function App() {
+/**
+ * Route map.
+ *
+ * `/`            landing page (static import - first paint)
+ * `/design`      living style guide (internal QA)
+ * `/app/*`       application shell (code-split with all app pages)
+ */
+export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <WalletProvider>
-        <TxProvider>
-          <BrowserRouter>
-            <Routes>
-              <Route path="/" element={<Landing />} />
-              <Route path="/app" element={<AppLayout />}>
-                <Route index element={<Explore />} />
-                <Route path="explore" element={<Explore />} />
-                <Route path="event/:id" element={<EventDetail />} />
-                <Route path="create" element={<CreateEvent />} />
-                <Route path="organizer" element={<Organizer />} />
-                <Route path="tickets" element={<MyTickets />} />
-                <Route path="profile" element={<Profile />} />
-              </Route>
-              <Route
-                path="*"
-                element={
-                  <div className="shell" style={{ padding: "4rem 0" }}>
-                    <EmptyState>
-                      Page not found. <a href="/app/explore">Go to the app →</a>
-                    </EmptyState>
-                  </div>
-                }
-              />
-            </Routes>
-          </BrowserRouter>
-        </TxProvider>
-      </WalletProvider>
-    </QueryClientProvider>
+    <AppProvider>
+      {/* Preview mode is an explicit, labeled design preview that never
+          mixes with live data (see lib/preview). */}
+      <PreviewProvider>
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/" element={<LandingPage />} />
+            <Route path="/design" element={<DesignSystemPage />} />
+
+            <Route path="/app" element={<AppShell />}>
+              <Route index element={<Navigate to="/app/home" replace />} />
+              <Route path="home" element={<HomePage />} />
+              <Route path="explore" element={<ExplorePage />} />
+              <Route path="my-spots" element={<MySpotsPage />} />
+              <Route path="dashboard" element={<DashboardPage />} />
+              <Route path="profile" element={<ProfilePage />} />
+              <Route path="scan" element={<ScanPage />} />
+              <Route path="create" element={<CreateEventPage />} />
+              <Route path="events/:eventId" element={<EventDetailPage />} />
+              <Route path="events/:eventId/manage" element={<ManageEventPage />} />
+            </Route>
+
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </Suspense>
+      </PreviewProvider>
+    </AppProvider>
   );
 }
