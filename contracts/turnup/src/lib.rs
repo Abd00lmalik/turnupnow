@@ -1,0 +1,1171 @@
+#![no_std]
+
+//! # TurnUp — deposit-backed event reservations and check-ins on Stellar (Soroban)
+//!
+//! TurnUp is a decentralized event RSVP and attendance system native to
+//! Stellar. Organizers create events with a refundable deposit denominated in
+//! any Stellar Asset Contract token (XLM or USDC on Testnet). Guests reserve a
+//! spot by escrowing exactly the deposit in this contract. Guests who check in
+//! receive their deposit back **immediately, in the same transaction**.
+//! No-shows forfeit their deposit, which is distributed according to the
+//! organizer's immutable policy (split among attendees, to the organizer, or to
+//! a designated beneficiary).
+//!
+//! ## Guarantees enforced on-chain (never in the frontend)
+//!
+//! - **Capacity**: once `reserved_count == capacity`, `reserve` rejects.
+//! - **One reservation per wallet per event**, including historical
+//!   (refunded/forfeited) reservations.
+//! - **Exact deposit escrow**: deposits are pulled via the Stellar Asset
+//!   Contract `transfer_from` (allowance flow: the guest approves this
+//!   contract as spender and the contract pulls with itself as spender, both
+//!   in one transaction) and held by this contract until resolution.
+//! - **Organizer bond**: an optional bond locked at creation. It is split
+//!   among depositors if the organizer cancels or never activates check-in.
+//! - **Permissionless settlement**: anyone may call `settle` once the event
+//!   has ended; no organizer can hold guest funds hostage.
+//! - **Organizer-failure protection**: if check-in was never activated by the
+//!   end time, all deposits are refunded and the bond is split among holders.
+//! - **Zero-attendance protection**: if check-in was activated but nobody
+//!   checked in, all deposits are refunded.
+//! - **Instant check-in refund**: `check_in` refunds the deposit in the same
+//!   transaction, and a reservation can never be checked in twice (replay
+//!   protection).
+//! - **Ticket nonces**: every reservation gets a unique nonce; `check_in`
+//!   verifies the scanned ticket's nonce against the on-chain reservation, so
+//!   QR payloads cannot be replayed across events or attendees.
+//!
+//! ## Design notes
+//!
+//! - Authorization: every state-changing function calls `require_auth()` on
+//!   the acting wallet (or an explicit organizer identity check in addition).
+//! - Soroban transactions are atomic and sequential per ledger entry, so
+//!   capacity checks, escrow transfers and refund payouts cannot race or
+//!   double-spend; a failed call reverts all state.
+//! - Deterministic accounting: holder order is a `Vec` (never a map
+//!   iteration), and indivisible remainders go one-by-one to the earliest
+//!   holders/attendees, mirroring the audited Gno.land predecessor rules.
+//! - This contract holds no secrets: ticket QR payloads contain only public
+//!   data (event id, reservation nonce, attendee address).
+
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, String,
+    Symbol, Vec,
+};
+
+#[cfg(test)]
+mod test;
+
+// ---------------------------------------------------------------------------
+// Lifecycle constants (mirroring the audited Gno.land predecessor rules)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_OPEN: u32 = 1;
+pub const STATUS_CHECKIN_ACTIVE: u32 = 2;
+pub const STATUS_CANCELLED: u32 = 3;
+pub const STATUS_SETTLED: u32 = 4;
+
+pub const OUTCOME_NONE: u32 = 0;
+pub const OUTCOME_COMPLETED: u32 = 1;
+pub const OUTCOME_ORGANIZER_FAILED: u32 = 2;
+pub const OUTCOME_CANCELLED: u32 = 3;
+
+pub const POLICY_ATTENDEES: u32 = 1;
+pub const POLICY_ORGANIZER: u32 = 2;
+pub const POLICY_BENEFICIARY: u32 = 3;
+
+pub const RES_ACTIVE: u32 = 1;
+pub const RES_CHECKED_IN: u32 = 2;
+pub const RES_REFUNDED: u32 = 3;
+pub const RES_FORFEITED: u32 = 4;
+
+/// Practical cap so a single settlement transaction stays within Soroban
+/// budget for realistic events. Larger events should be chunked (future work).
+pub const MAX_CAPACITY: u32 = 500;
+/// Max number of events returned by one `list_events` call.
+pub const LIST_BATCH_MAX: u32 = 100;
+
+// Storage keys.
+const EVENT: Symbol = symbol_short!("EVENT"); // (EVENT, id) -> Event
+const RESERVATION: Symbol = symbol_short!("RESV"); // (RESV, id, addr) -> Reservation
+const HOLDERS: Symbol = symbol_short!("HOLDERS"); // (HOLDERS, id) -> Vec<Address>
+const ATTENDEES: Symbol = symbol_short!("ATTENDEES"); // (ATTENDEES, id) -> Vec<Address>
+const ORG_INDEX: Symbol = symbol_short!("ORGIDX"); // (ORGIDX, addr) -> Vec<u32>
+const HOLDER_INDEX: Symbol = symbol_short!("HOLDIDX"); // (HOLDIDX, addr) -> Vec<u32>
+const EVENT_COUNT: Symbol = symbol_short!("EVCOUNT"); // instance u32
+const NONCE: Symbol = symbol_short!("NONCE"); // instance u64
+
+// TTL maintenance: keep persistent entries alive ~10 months at 5s per ledger.
+const TTL_THRESHOLD: u32 = 1024;
+const TTL_EXTEND_TO: u32 = 5_184_000;
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// One TurnUp event and its accounting state.
+#[contracttype]
+pub struct Event {
+    pub id: u32,
+    pub organizer: Address,
+    // Descriptive fields (editable via `update_details` until terminal state).
+    pub name: String,
+    pub description: String,
+    pub event_time: u64,
+    pub location: String,
+    pub online_details: String,
+    // Financial and schedule fields (immutable once the first reservation is made).
+    pub deposit_asset: Address,
+    pub deposit_amount: i128,
+    pub capacity: u32,
+    pub reservation_cutoff: u64,
+    pub checkin_open: u64,
+    pub end_time: u64,
+    pub policy: u32,
+    pub beneficiary: Option<Address>,
+    pub bond_amount: i128,
+    // Lifecycle.
+    pub status: u32,
+    pub outcome: u32,
+    pub locked: bool,
+    // Accounting.
+    pub reserved_count: u32,
+    pub checkedin_count: u32,
+}
+
+/// One wallet's spot in one event. Exactly one deposit liability of
+/// `deposit_amount` (smallest units of `deposit_asset`) is attached while
+/// `state == RES_ACTIVE`. `nonce` uniquely identifies this reservation for
+/// ticket QR binding and replay protection.
+#[contracttype]
+pub struct Reservation {
+    pub holder: Address,
+    pub deposit_amount: i128,
+    pub state: u32,
+    pub offered_to: Option<Address>,
+    pub created_at: u64,
+    pub checkedin_at: u64,
+    pub nonce: u64,
+}
+
+/// Display-safe snapshot of one event returned by `get_event` / `list_events`.
+#[contracttype]
+#[derive(Debug, Eq, PartialEq)]
+pub struct EventView {
+    pub id: u32,
+    pub organizer: Address,
+    pub name: String,
+    pub description: String,
+    pub event_time: u64,
+    pub location: String,
+    pub online_details: String,
+    pub deposit_asset: Address,
+    pub deposit_amount: i128,
+    pub capacity: u32,
+    pub reserved_count: u32,
+    pub checkedin_count: u32,
+    pub reservation_cutoff: u64,
+    pub checkin_open: u64,
+    pub end_time: u64,
+    pub policy: u32,
+    pub beneficiary: Option<Address>,
+    pub bond_amount: i128,
+    pub status: u32,
+    pub outcome: u32,
+    pub locked: bool,
+}
+
+/// Display-safe snapshot of one wallet's reservation (zero-sentinel when the
+/// wallet holds no reservation for the event: `state == 0`).
+#[contracttype]
+pub struct ReservationView {
+    pub state: u32,
+    pub deposit_amount: i128,
+    pub offered_to: Option<Address>,
+    pub created_at: u64,
+    pub checkedin_at: u64,
+    pub nonce: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Errors (machine-readable; the frontend maps codes to human messages)
+// ---------------------------------------------------------------------------
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    // Create-time validation.
+    NameRequired = 1,
+    VenueOrOnlineRequired = 2,
+    DepositMustBePositive = 3,
+    CapacityInvalid = 4,
+    EventTimeInvalid = 5,
+    CheckinWindowInvalid = 6,
+    CutoffMustBeFuture = 7,
+    CutoffAfterCheckinOpen = 8,
+    EndTimeMustBeFuture = 9,
+    PolicyInvalid = 10,
+    BeneficiaryInvalid = 11,
+    BondInvalid = 12,
+    AccountingOverflow = 13,
+    // Event access.
+    EventNotFound = 14,
+    NotOpenForReservations = 15,
+    CutoffPassed = 16,
+    EventFull = 17,
+    AlreadyReserved = 18,
+    NoReservation = 19,
+    ReservationNotActive = 20,
+    // Check-in.
+    CheckinNotActive = 21,
+    EventEnded = 22,
+    CheckinNotOpenYet = 23,
+    InvalidTicketNonce = 24,
+    OnlyOrganizer = 25,
+    CannotActivateFromState = 26,
+    // Terminal states.
+    AlreadyTerminal = 27,
+    SettleTooEarly = 28,
+    CancelTooLate = 29,
+    // Transfers.
+    TransfersRequireOpen = 30,
+    TransferToSelf = 31,
+    TransferTargetHasReservation = 32,
+    NoPendingOffer = 33,
+    AmbiguousOffer = 34,
+    // Details update.
+    NotOrganizerOrTerminal = 35,
+}
+
+// ---------------------------------------------------------------------------
+// Contract
+// ---------------------------------------------------------------------------
+
+#[contract]
+pub struct TurnUp;
+
+#[contractimpl]
+impl TurnUp {
+    // ------------------------------------------------------------------
+    // Writes
+    // ------------------------------------------------------------------
+
+    /// Create a new event. The organizer escrows `bond_amount` (in the
+    /// deposit asset) as a good-faith bond. Time parameters are unix
+    /// seconds; validation requires `now < reservation_cutoff <= checkin_open
+    /// < end_time` and `0 < event_time <= end_time`. `beneficiary` must be
+    /// `Some` only for `POLICY_BENEFICIARY`. Returns the new event id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_event(
+        env: Env,
+        organizer: Address,
+        name: String,
+        description: String,
+        event_time: u64,
+        location: String,
+        online_details: String,
+        deposit_asset: Address,
+        deposit_amount: i128,
+        capacity: u32,
+        reservation_cutoff: u64,
+        checkin_open: u64,
+        end_time: u64,
+        policy: u32,
+        beneficiary: Option<Address>,
+        bond_amount: i128,
+    ) -> Result<u32, Error> {
+        organizer.require_auth();
+
+        let now = env.ledger().timestamp();
+
+        if name.is_empty() {
+            return Err(Error::NameRequired);
+        }
+        if location.is_empty() && online_details.is_empty() {
+            return Err(Error::VenueOrOnlineRequired);
+        }
+        if deposit_amount <= 0 {
+            return Err(Error::DepositMustBePositive);
+        }
+        if capacity == 0 || capacity > MAX_CAPACITY {
+            return Err(Error::CapacityInvalid);
+        }
+        if event_time == 0 || event_time > end_time {
+            return Err(Error::EventTimeInvalid);
+        }
+        if checkin_open == 0 || end_time <= checkin_open {
+            return Err(Error::CheckinWindowInvalid);
+        }
+        if reservation_cutoff <= now {
+            return Err(Error::CutoffMustBeFuture);
+        }
+        if reservation_cutoff > checkin_open {
+            return Err(Error::CutoffAfterCheckinOpen);
+        }
+        if end_time <= now {
+            return Err(Error::EndTimeMustBeFuture);
+        }
+        match policy {
+            POLICY_ATTENDEES | POLICY_ORGANIZER => {
+                if beneficiary.is_some() {
+                    return Err(Error::BeneficiaryInvalid);
+                }
+            }
+            POLICY_BENEFICIARY => {
+                if beneficiary.is_none() {
+                    return Err(Error::BeneficiaryInvalid);
+                }
+            }
+            _ => return Err(Error::PolicyInvalid),
+        }
+        if bond_amount < 0 {
+            return Err(Error::BondInvalid);
+        }
+        // Aggregate accounting must never overflow i128.
+        if (capacity as i128)
+            .checked_mul(deposit_amount)
+            .and_then(|v| v.checked_add(bond_amount))
+            .is_none()
+        {
+            return Err(Error::AccountingOverflow);
+        }
+
+        let id: u32 = env
+            .storage()
+            .instance()
+            .get(&EVENT_COUNT)
+            .unwrap_or(0u32)
+            .checked_add(1)
+            .ok_or(Error::AccountingOverflow)?;
+
+        let ev = Event {
+            id,
+            organizer: organizer.clone(),
+            name,
+            description,
+            event_time,
+            location,
+            online_details,
+            deposit_asset: deposit_asset.clone(),
+            deposit_amount,
+            capacity,
+            reservation_cutoff,
+            checkin_open,
+            end_time,
+            policy,
+            beneficiary,
+            bond_amount,
+            status: STATUS_OPEN,
+            outcome: OUTCOME_NONE,
+            locked: false,
+            reserved_count: 0,
+            checkedin_count: 0,
+        };
+
+        // Lock the organizer bond (anti-spam, compensates depositors on
+        // organizer failure). The organizer approves this contract as spender
+        // (SAC `approve`) in the same transaction; the contract pulls with
+        // itself as spender.
+        if bond_amount > 0 {
+            token::TokenClient::new(&env, &deposit_asset).transfer_from(
+                &env.current_contract_address(),
+                &organizer,
+                &env.current_contract_address(),
+                &bond_amount,
+            );
+        }
+
+        put_event(&env, &ev);
+        push_index(&env, &ORG_INDEX, &organizer, id);
+        env.storage().instance().set(&EVENT_COUNT, &id);
+        bump_instance_ttl(&env);
+
+        env.events()
+            .publish((EVENT_TOPIC, id, CREATE_TOPIC), organizer);
+        Ok(id)
+    }
+
+    /// Edit purely descriptive details. Allowed any time before the event is
+    /// settled or cancelled; financial fields are immutable by construction.
+    pub fn update_details(
+        env: Env,
+        organizer: Address,
+        event_id: u32,
+        name: String,
+        description: String,
+        location: String,
+        online_details: String,
+        event_time: u64,
+    ) -> Result<(), Error> {
+        organizer.require_auth();
+
+        let mut ev = get_event(&env, event_id)?;
+        if ev.organizer != organizer {
+            return Err(Error::OnlyOrganizer);
+        }
+        if ev.status == STATUS_CANCELLED || ev.status == STATUS_SETTLED {
+            return Err(Error::NotOrganizerOrTerminal);
+        }
+        if name.is_empty() {
+            return Err(Error::NameRequired);
+        }
+        if location.is_empty() && online_details.is_empty() {
+            return Err(Error::VenueOrOnlineRequired);
+        }
+        if event_time == 0 || event_time > ev.end_time {
+            return Err(Error::EventTimeInvalid);
+        }
+
+        ev.name = name;
+        ev.description = description;
+        ev.location = location;
+        ev.online_details = online_details;
+        ev.event_time = event_time;
+        put_event(&env, &ev);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, UPDATE_TOPIC), organizer);
+        Ok(())
+    }
+
+    /// Reserve one spot. The guest escrows exactly `deposit_amount` of the
+    /// event's deposit asset. Returns the reservation's unique nonce (used in
+    /// the ticket QR payload).
+    pub fn reserve(env: Env, guest: Address, event_id: u32) -> Result<u64, Error> {
+        guest.require_auth();
+
+        let now = env.ledger().timestamp();
+        let mut ev = get_event(&env, event_id)?;
+        if ev.status != STATUS_OPEN {
+            return Err(Error::NotOpenForReservations);
+        }
+        if now > ev.reservation_cutoff {
+            return Err(Error::CutoffPassed);
+        }
+        if ev.reserved_count >= ev.capacity {
+            return Err(Error::EventFull);
+        }
+        if get_reservation(&env, event_id, &guest).is_some() {
+            return Err(Error::AlreadyReserved);
+        }
+
+        // Pull the deposit into escrow (checked against capacity and
+        // duplicates first: no state mutation before all checks pass). The
+        // guest approves this contract as spender in the same transaction;
+        // the contract pulls with itself as spender.
+        token::TokenClient::new(&env, &ev.deposit_asset.clone()).transfer_from(
+            &env.current_contract_address(),
+            &guest,
+            &env.current_contract_address(),
+            &ev.deposit_amount,
+        );
+
+        let nonce = next_nonce(&env);
+        let res = Reservation {
+            holder: guest.clone(),
+            deposit_amount: ev.deposit_amount,
+            state: RES_ACTIVE,
+            offered_to: None,
+            created_at: now,
+            checkedin_at: 0,
+            nonce,
+        };
+        put_reservation(&env, event_id, &guest, &res);
+
+        let mut holders = get_holders(&env, event_id);
+        holders.push_back(guest.clone());
+        put_holders(&env, event_id, &holders);
+        push_index(&env, &HOLDER_INDEX, &guest, event_id);
+
+        ev.reserved_count += 1;
+        ev.locked = true;
+        put_event(&env, &ev);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, RESERVE_TOPIC), guest);
+        Ok(nonce)
+    }
+
+    /// Cancel an active reservation before the reservation cutoff. The
+    /// deposit is refunded and the spot is freed.
+    pub fn cancel_reservation(env: Env, guest: Address, event_id: u32) -> Result<(), Error> {
+        guest.require_auth();
+
+        let now = env.ledger().timestamp();
+        let mut ev = get_event(&env, event_id)?;
+        if ev.status != STATUS_OPEN {
+            return Err(Error::NotOpenForReservations);
+        }
+        if now > ev.reservation_cutoff {
+            return Err(Error::CutoffPassed);
+        }
+        let mut res = get_reservation(&env, event_id, &guest).ok_or(Error::NoReservation)?;
+        if res.state != RES_ACTIVE {
+            return Err(Error::ReservationNotActive);
+        }
+
+        res.state = RES_REFUNDED;
+        res.offered_to = None;
+        put_reservation(&env, event_id, &guest, &res);
+
+        ev.reserved_count = ev.reserved_count.saturating_sub(1);
+        put_event(&env, &ev);
+
+        // Refund the deposit.
+        token::TokenClient::new(&env, &ev.deposit_asset).transfer(
+            &env.current_contract_address(),
+            &guest,
+            &res.deposit_amount,
+        );
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, CANCEL_TOPIC), guest);
+        Ok(())
+    }
+
+    /// Offer the caller's reservation to another wallet. The deposit stays
+    /// escrowed; the receiver must explicitly accept before the reservation
+    /// moves. A new offer replaces any previous pending offer.
+    pub fn offer_transfer(
+        env: Env,
+        holder: Address,
+        event_id: u32,
+        to_wallet: Address,
+    ) -> Result<(), Error> {
+        holder.require_auth();
+
+        let now = env.ledger().timestamp();
+        let ev = get_event(&env, event_id)?;
+        if ev.status != STATUS_OPEN {
+            return Err(Error::TransfersRequireOpen);
+        }
+        if now > ev.reservation_cutoff {
+            return Err(Error::CutoffPassed);
+        }
+        let mut res = get_reservation(&env, event_id, &holder).ok_or(Error::NoReservation)?;
+        if res.state != RES_ACTIVE {
+            return Err(Error::ReservationNotActive);
+        }
+        if to_wallet == holder {
+            return Err(Error::TransferToSelf);
+        }
+        if get_reservation(&env, event_id, &to_wallet).is_some() {
+            return Err(Error::TransferTargetHasReservation);
+        }
+
+        res.offered_to = Some(to_wallet.clone());
+        put_reservation(&env, event_id, &holder, &res);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, OFFER_TOPIC), to_wallet);
+        Ok(())
+    }
+
+    /// Clear a pending transfer offer (the holder's way out of an unwanted
+    /// offer).
+    pub fn revoke_transfer_offer(env: Env, holder: Address, event_id: u32) -> Result<(), Error> {
+        holder.require_auth();
+
+        let mut res = get_reservation(&env, event_id, &holder).ok_or(Error::NoReservation)?;
+        if res.offered_to.is_none() {
+            return Err(Error::NoPendingOffer);
+        }
+
+        res.offered_to = None;
+        put_reservation(&env, event_id, &holder, &res);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, REVOKE_TOPIC), holder);
+        Ok(())
+    }
+
+    /// Complete a transfer: the calling wallet must be the receiver of a
+    /// pending offer. Ownership moves with the existing deposit liability; no
+    /// additional deposit is paid. If two holders simultaneously offered to
+    /// the same wallet, acceptance is rejected as ambiguous.
+    pub fn accept_transfer(env: Env, receiver: Address, event_id: u32) -> Result<(), Error> {
+        receiver.require_auth();
+
+        let now = env.ledger().timestamp();
+        let ev = get_event(&env, event_id)?;
+        if ev.status != STATUS_OPEN {
+            return Err(Error::TransfersRequireOpen);
+        }
+        if now > ev.reservation_cutoff {
+            return Err(Error::CutoffPassed);
+        }
+        if get_reservation(&env, event_id, &receiver).is_some() {
+            return Err(Error::TransferTargetHasReservation);
+        }
+
+        // Find the unique holder offering to the receiver.
+        let holders = get_holders(&env, event_id);
+        let mut holder: Option<Address> = None;
+        for h in holders.iter() {
+            if let Some(r) = get_reservation(&env, event_id, &h) {
+                if r.state == RES_ACTIVE && r.offered_to == Some(receiver.clone()) {
+                    if holder.is_some() {
+                        return Err(Error::AmbiguousOffer);
+                    }
+                    holder = Some(h);
+                }
+            }
+        }
+        let holder = holder.ok_or(Error::NoPendingOffer)?;
+
+        let mut res = get_reservation(&env, event_id, &holder)
+            .ok_or(Error::NoReservation)?;
+        if res.state != RES_ACTIVE {
+            return Err(Error::ReservationNotActive);
+        }
+
+        // Move ownership in the holder's original position.
+        res.holder = receiver.clone();
+        res.offered_to = None;
+        remove_reservation(&env, event_id, &holder);
+        put_reservation(&env, event_id, &receiver, &res);
+
+        let mut hs = get_holders(&env, event_id);
+        for i in 0..hs.len() {
+            if let Some(h) = hs.get(i) {
+                if h == holder {
+                    hs.set(i, receiver.clone());
+                    break;
+                }
+            }
+        }
+        put_holders(&env, event_id, &hs);
+        push_index(&env, &HOLDER_INDEX, &receiver, event_id);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, ACCEPT_TOPIC), receiver);
+        Ok(())
+    }
+
+    /// Turn on check-in for the event. Only the organizer, only while the
+    /// event is open, only within [checkin_open, end_time).
+    pub fn activate_checkin(env: Env, organizer: Address, event_id: u32) -> Result<(), Error> {
+        organizer.require_auth();
+
+        let now = env.ledger().timestamp();
+        let mut ev = get_event(&env, event_id)?;
+        if ev.organizer != organizer {
+            return Err(Error::OnlyOrganizer);
+        }
+        if ev.status != STATUS_OPEN {
+            return Err(Error::CannotActivateFromState);
+        }
+        if now < ev.checkin_open {
+            return Err(Error::CheckinNotOpenYet);
+        }
+        if now >= ev.end_time {
+            return Err(Error::EventEnded);
+        }
+
+        ev.status = STATUS_CHECKIN_ACTIVE;
+        put_event(&env, &ev);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, ACTIVATE_TOPIC), organizer);
+        Ok(())
+    }
+
+    /// Record attendance for `attendee` and refund their deposit immediately,
+    /// in the same transaction. Called by the organizer (the check-in console
+    /// scans the guest's unique ticket QR: event id + reservation nonce +
+    /// attendee address — no secrets involved).
+    ///
+    /// Guards, verified on-chain regardless of any frontend behaviour:
+    ///   - the caller is the organizer (and authorized),
+    ///   - check-in is active and the event has not ended,
+    ///   - the attendee holds an active reservation,
+    ///   - the ticket nonce matches the reservation (no cross-event or
+    ///     cross-attendee collision, no stale QR),
+    ///   - the reservation has not already been checked in (no replay).
+    pub fn check_in(
+        env: Env,
+        organizer: Address,
+        event_id: u32,
+        attendee: Address,
+        ticket_nonce: u64,
+    ) -> Result<(), Error> {
+        organizer.require_auth();
+
+        let now = env.ledger().timestamp();
+        let mut ev = get_event(&env, event_id)?;
+        if ev.organizer != organizer {
+            return Err(Error::OnlyOrganizer);
+        }
+        if ev.status != STATUS_CHECKIN_ACTIVE {
+            return Err(Error::CheckinNotActive);
+        }
+        if now >= ev.end_time {
+            return Err(Error::EventEnded);
+        }
+        let mut res = get_reservation(&env, event_id, &attendee).ok_or(Error::NoReservation)?;
+        if res.state != RES_ACTIVE {
+            return Err(Error::ReservationNotActive);
+        }
+        if res.nonce != ticket_nonce {
+            return Err(Error::InvalidTicketNonce);
+        }
+
+        // Mark first (no double payout possible), then refund.
+        res.state = RES_CHECKED_IN;
+        res.checkedin_at = now;
+        res.offered_to = None;
+        put_reservation(&env, event_id, &attendee, &res);
+
+        let mut attendees = get_attendees(&env, event_id);
+        attendees.push_back(attendee.clone());
+        put_attendees(&env, event_id, &attendees);
+
+        ev.checkedin_count += 1;
+        put_event(&env, &ev);
+
+        token::TokenClient::new(&env, &ev.deposit_asset)
+            .transfer(&env.current_contract_address(), &attendee, &res.deposit_amount);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, CHECKIN_TOPIC), attendee);
+        Ok(())
+    }
+
+    /// Cancel the event and settle every payout in the same transaction:
+    /// every active reservation is refunded, and the bond is split equally
+    /// among them (remainder to the earliest holders; with no holders, back
+    /// to the organizer). Checked-in guests keep the refunds they already
+    /// received at check-in. An organizer can never cancel and keep deposits.
+    pub fn cancel_event(env: Env, organizer: Address, event_id: u32) -> Result<(), Error> {
+        organizer.require_auth();
+
+        let now = env.ledger().timestamp();
+        let mut ev = get_event(&env, event_id)?;
+        if ev.organizer != organizer {
+            return Err(Error::OnlyOrganizer);
+        }
+        if ev.status != STATUS_OPEN && ev.status != STATUS_CHECKIN_ACTIVE {
+            return Err(Error::AlreadyTerminal);
+        }
+        if now >= ev.end_time {
+            return Err(Error::CancelTooLate);
+        }
+
+        let token = token::TokenClient::new(&env, &ev.deposit_asset.clone());
+        let contract = env.current_contract_address();
+        let active = active_holders(&env, event_id);
+
+        for h in active.iter() {
+            let mut res = get_reservation(&env, event_id, &h)
+                .ok_or(Error::NoReservation)?;
+            res.state = RES_REFUNDED;
+            res.offered_to = None;
+            put_reservation(&env, event_id, &h, &res);
+            token.transfer(&contract, &h, &res.deposit_amount);
+        }
+
+        distribute_bond(&env, &ev, &active);
+
+        ev.status = STATUS_CANCELLED;
+        ev.outcome = OUTCOME_CANCELLED;
+        ev.reserved_count = 0;
+        put_event(&env, &ev);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, CANCEL_TOPIC), organizer);
+        Ok(())
+    }
+
+    /// Finalize an ended event. **Permissionless**: anyone may call it once
+    /// `end_time` has passed, so no organizer can hold guest funds hostage.
+    ///
+    /// - If check-in was never activated (organizer failure): every active
+    ///   reservation is refunded and the bond is split among holders.
+    /// - If check-in was activated but nobody checked in (zero attendance):
+    ///   all active deposits are refunded and the bond returns to the
+    ///   organizer.
+    /// - Otherwise active reservations are no-shows: deposits are forfeited
+    ///   and distributed per the immutable policy; the bond returns to the
+    ///   organizer.
+    pub fn settle(env: Env, caller: Address, event_id: u32) -> Result<(), Error> {
+        caller.require_auth();
+
+        let now = env.ledger().timestamp();
+        let mut ev = get_event(&env, event_id)?;
+        if ev.status != STATUS_OPEN && ev.status != STATUS_CHECKIN_ACTIVE {
+            return Err(Error::AlreadyTerminal);
+        }
+        if now < ev.end_time {
+            return Err(Error::SettleTooEarly);
+        }
+
+        let token = token::TokenClient::new(&env, &ev.deposit_asset.clone());
+        let contract = env.current_contract_address();
+        let active = active_holders(&env, event_id);
+
+        if ev.status == STATUS_OPEN {
+            // Organizer failed to activate check-in before the end.
+            ev.outcome = OUTCOME_ORGANIZER_FAILED;
+            for h in active.iter() {
+                let mut res = get_reservation(&env, event_id, &h)
+                    .ok_or(Error::NoReservation)?;
+                res.state = RES_REFUNDED;
+                res.offered_to = None;
+                put_reservation(&env, event_id, &h, &res);
+                token.transfer(&contract, &h, &res.deposit_amount);
+            }
+            distribute_bond(&env, &ev, &active);
+        } else {
+            ev.outcome = OUTCOME_COMPLETED;
+            if ev.checkedin_count == 0 {
+                // Zero-attendance protection: refund all, override the
+                // no-show policy, bond back to the organizer.
+                for h in active.iter() {
+                    let mut res = get_reservation(&env, event_id, &h)
+                        .ok_or(Error::NoReservation)?;
+                    res.state = RES_REFUNDED;
+                    res.offered_to = None;
+                    put_reservation(&env, event_id, &h, &res);
+                    token.transfer(&contract, &h, &res.deposit_amount);
+                }
+                if ev.bond_amount > 0 {
+                    token.transfer(&contract, &ev.organizer, &ev.bond_amount);
+                }
+            } else {
+                // No-shows: forfeit and distribute per policy.
+                let mut forfeited: i128 = 0;
+                for h in active.iter() {
+                    let mut res = get_reservation(&env, event_id, &h)
+                        .ok_or(Error::NoReservation)?;
+                    res.state = RES_FORFEITED;
+                    res.offered_to = None;
+                    put_reservation(&env, event_id, &h, &res);
+                    forfeited += res.deposit_amount;
+                }
+                distribute_forfeits(&env, &ev, &token, &contract, forfeited);
+                if ev.bond_amount > 0 {
+                    token.transfer(&contract, &ev.organizer, &ev.bond_amount);
+                }
+            }
+        }
+
+        ev.status = STATUS_SETTLED;
+        ev.reserved_count = 0;
+        put_event(&env, &ev);
+
+        env.events()
+            .publish((EVENT_TOPIC, event_id, SETTLE_TOPIC), caller);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Reads
+    // ------------------------------------------------------------------
+
+    /// Total number of events ever created.
+    pub fn event_count(env: Env) -> u32 {
+        env.storage().instance().get(&EVENT_COUNT).unwrap_or(0)
+    }
+
+    /// Display-safe snapshot of one event. `Error::EventNotFound` for
+    /// unknown ids.
+    pub fn get_event(env: Env, event_id: u32) -> Result<EventView, Error> {
+        let ev = get_event_internal(&env, event_id)?;
+        Ok(to_view(&ev))
+    }
+
+    /// Up to `LIST_BATCH_MAX` event snapshots for ids in `[from_id, to_id]`
+    /// (inclusive, clamped to the event count). The app's discovery feed
+    /// paginates with this.
+    pub fn list_events(env: Env, from_id: u32, to_id: u32) -> Vec<EventView> {
+        let count = env.storage().instance().get(&EVENT_COUNT).unwrap_or(0u32);
+        let mut out = Vec::new(&env);
+        if count == 0 || from_id == 0 || to_id < from_id {
+            return out;
+        }
+        let lo = from_id;
+        let hi = to_id.min(from_id + LIST_BATCH_MAX - 1).min(count);
+        for id in lo..=hi {
+            if let Some(ev) = env.storage().persistent().get(&(EVENT, id)) {
+                let ev: Event = ev;
+                out.push_back(to_view(&ev));
+            }
+        }
+        out
+    }
+
+    /// Snapshot of one wallet's reservation on one event (zero-sentinel
+    /// `state == 0` when the wallet holds no reservation).
+    pub fn get_reservation(env: Env, event_id: u32, wallet: Address) -> ReservationView {
+        let res = env
+            .storage()
+            .persistent()
+            .get(&(RESERVATION, event_id, wallet.clone()));
+        match res {
+            Some(r) => {
+                let r: Reservation = r;
+                ReservationView {
+                    state: r.state,
+                    deposit_amount: r.deposit_amount,
+                    offered_to: r.offered_to,
+                    created_at: r.created_at,
+                    checkedin_at: r.checkedin_at,
+                    nonce: r.nonce,
+                }
+            }
+            None => ReservationView {
+                state: 0,
+                deposit_amount: 0,
+                offered_to: None,
+                created_at: 0,
+                checkedin_at: 0,
+                nonce: 0,
+            },
+        }
+    }
+
+    /// Event ids created by one organizer (for the organizer dashboard).
+    pub fn events_by_organizer(env: Env, organizer: Address) -> Vec<u32> {
+        env.storage()
+            .persistent()
+            .get(&(ORG_INDEX, organizer))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Event ids where the wallet holds or held a reservation (for the
+    /// guest dashboard).
+    pub fn events_by_holder(env: Env, wallet: Address) -> Vec<u32> {
+        env.storage()
+            .persistent()
+            .get(&(HOLDER_INDEX, wallet))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// The holder (if any) whose active reservation is currently offered to
+    /// `receiver` — how a receiver discovers an incoming transfer. If two
+    /// holders offered simultaneously this returns the earliest; `accept_transfer`
+    /// still rejects the ambiguous case.
+    pub fn incoming_offer(env: Env, event_id: u32, receiver: Address) -> Option<Address> {
+        let holders = get_holders(&env, event_id);
+        for h in holders.iter() {
+            if let Some(r) = get_reservation(&env, event_id, &h) {
+                if r.state == RES_ACTIVE && r.offered_to == Some(receiver.clone()) {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+const EVENT_TOPIC: Symbol = symbol_short!("TURNUP");
+const CREATE_TOPIC: Symbol = symbol_short!("CREATED");
+const UPDATE_TOPIC: Symbol = symbol_short!("UPDATED");
+const RESERVE_TOPIC: Symbol = symbol_short!("RESERVED");
+const CANCEL_TOPIC: Symbol = symbol_short!("CANCELLED");
+const OFFER_TOPIC: Symbol = symbol_short!("OFFERED");
+const REVOKE_TOPIC: Symbol = symbol_short!("REVOKED");
+const ACCEPT_TOPIC: Symbol = symbol_short!("ACCEPTED");
+const ACTIVATE_TOPIC: Symbol = symbol_short!("ACTIVE");
+const CHECKIN_TOPIC: Symbol = symbol_short!("CHECKEDIN");
+const SETTLE_TOPIC: Symbol = symbol_short!("SETTLED");
+
+fn get_event_internal(env: &Env, event_id: u32) -> Result<Event, Error> {
+    env.storage()
+        .persistent()
+        .get(&(EVENT, event_id))
+        .ok_or(Error::EventNotFound)
+}
+
+fn get_event(env: &Env, event_id: u32) -> Result<Event, Error> {
+    get_event_internal(env, event_id)
+}
+
+fn put_event(env: &Env, ev: &Event) {
+    let key = (EVENT, ev.id);
+    env.storage().persistent().set(&key, ev);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn get_reservation(env: &Env, event_id: u32, wallet: &Address) -> Option<Reservation> {
+    env.storage()
+        .persistent()
+        .get(&(RESERVATION, event_id, wallet.clone()))
+}
+
+fn put_reservation(env: &Env, event_id: u32, wallet: &Address, res: &Reservation) {
+    let key = (RESERVATION, event_id, wallet.clone());
+    env.storage().persistent().set(&key, res);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn remove_reservation(env: &Env, event_id: u32, wallet: &Address) {
+    let key = (RESERVATION, event_id, wallet.clone());
+    env.storage().persistent().remove(&key);
+}
+
+fn get_holders(env: &Env, event_id: u32) -> Vec<Address> {
+    env.storage()
+        .persistent()
+        .get(&(HOLDERS, event_id))
+        .unwrap_or(Vec::new(env))
+}
+
+fn put_holders(env: &Env, event_id: u32, holders: &Vec<Address>) {
+    let key = (HOLDERS, event_id);
+    env.storage().persistent().set(&key, holders);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn get_attendees(env: &Env, event_id: u32) -> Vec<Address> {
+    env.storage()
+        .persistent()
+        .get(&(ATTENDEES, event_id))
+        .unwrap_or(Vec::new(env))
+}
+
+fn put_attendees(env: &Env, event_id: u32, attendees: &Vec<Address>) {
+    let key = (ATTENDEES, event_id);
+    env.storage().persistent().set(&key, attendees);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn push_index(env: &Env, index: &Symbol, wallet: &Address, event_id: u32) {
+    let key = (index.clone(), wallet.clone());
+    let mut list: Vec<u32> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+    list.push_back(event_id);
+    env.storage().persistent().set(&key, &list);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn next_nonce(env: &Env) -> u64 {
+    let n: u64 = env.storage().instance().get(&NONCE).unwrap_or(0u64) + 1;
+    env.storage().instance().set(&NONCE, &n);
+    n
+}
+
+fn bump_instance_ttl(env: &Env) {
+    env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Active holders in first-acquisition order — the outstanding deposit
+/// liability set and the compensation set for bond distribution.
+fn active_holders(env: &Env, event_id: u32) -> Vec<Address> {
+    let holders = get_holders(env, event_id);
+    let mut out = Vec::new(env);
+    for h in holders.iter() {
+        if let Some(r) = get_reservation(env, event_id, &h) {
+            if r.state == RES_ACTIVE {
+                out.push_back(h);
+            }
+        }
+    }
+    out
+}
+
+/// Pay the organizer bond: split equally among `recipients` with the
+/// indivisible remainder to the earliest; without recipients, back to the
+/// organizer.
+fn distribute_bond(env: &Env, ev: &Event, recipients: &Vec<Address>) {
+    if ev.bond_amount <= 0 {
+        return;
+    }
+    let token = token::TokenClient::new(env, &ev.deposit_asset);
+    let contract = env.current_contract_address();
+    let n = recipients.len();
+    if n == 0 {
+        token.transfer(&contract, &ev.organizer, &ev.bond_amount);
+        return;
+    }
+    let per = ev.bond_amount / (n as i128);
+    let rem = ev.bond_amount % (n as i128);
+    for (i, r) in recipients.iter().enumerate() {
+        let amt = per + if (i as i128) < rem { 1 } else { 0 };
+        if amt > 0 {
+            token.transfer(&contract, &r, &amt);
+        }
+    }
+}
+
+/// Distribute forfeited no-show deposits per the event's immutable policy.
+fn distribute_forfeits(
+    env: &Env,
+    ev: &Event,
+    token: &token::TokenClient,
+    contract: &Address,
+    forfeited: i128,
+) {
+    if forfeited <= 0 {
+        return;
+    }
+    match ev.policy {
+        POLICY_ATTENDEES => {
+            let attendees = get_attendees(env, ev.id);
+            let n = attendees.len();
+            if n == 0 {
+                return;
+            }
+            let per = forfeited / (n as i128);
+            let rem = forfeited % (n as i128);
+            for (i, a) in attendees.iter().enumerate() {
+                let amt = per + if (i as i128) < rem { 1 } else { 0 };
+                if amt > 0 {
+                    token.transfer(contract, &a, &amt);
+                }
+            }
+        }
+        POLICY_ORGANIZER => {
+            token.transfer(contract, &ev.organizer, &forfeited);
+        }
+        POLICY_BENEFICIARY => {
+            if let Some(b) = ev.beneficiary.clone() {
+                token.transfer(contract, &b, &forfeited);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn to_view(ev: &Event) -> EventView {
+    EventView {
+        id: ev.id,
+        organizer: ev.organizer.clone(),
+        name: ev.name.clone(),
+        description: ev.description.clone(),
+        event_time: ev.event_time,
+        location: ev.location.clone(),
+        online_details: ev.online_details.clone(),
+        deposit_asset: ev.deposit_asset.clone(),
+        deposit_amount: ev.deposit_amount,
+        capacity: ev.capacity,
+        reserved_count: ev.reserved_count,
+        checkedin_count: ev.checkedin_count,
+        reservation_cutoff: ev.reservation_cutoff,
+        checkin_open: ev.checkin_open,
+        end_time: ev.end_time,
+        policy: ev.policy,
+        beneficiary: ev.beneficiary.clone(),
+        bond_amount: ev.bond_amount,
+        status: ev.status,
+        outcome: ev.outcome,
+        locked: ev.locked,
+    }
+}

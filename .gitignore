@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.local
+
+# Rust
+contracts/**/target/
+target/
+
+# Env - never commit secrets or local config
+.env
+.env.*
+!.env.example
+
+# Logs & OS
+*.log
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+
+# Vercel
+.vercel
+contracts/**/test_snapshots/

@@ -1,0 +1,14 @@
+{
+  "name": "turnupnow",
+  "private": true,
+  "version": "1.0.0",
+  "description": "TurnUp - deposit-backed event RSVPs and check-ins on Stellar (Soroban). Guests stake XLM or USDC, show up, and get their deposit back; no-shows fund the event.",
+  "scripts": {
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
+    "typecheck:web": "npm --prefix web run typecheck",
+    "test:contract": "cd contracts/turnup && cargo test",
+    "build:contract": "cd contracts/turnup && cargo build --target wasm32v1-none --release"
+  },
+  "license": "MIT"
+}
