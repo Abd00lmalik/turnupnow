@@ -1,3 +1,6 @@
+// Polyfills MUST run first: stellar-sdk's codec chain touches the Buffer
+// global at import time (see src/lib/polyfills.ts). Keep this import first.
+import "./lib/polyfills";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "@fontsource-variable/inter";
