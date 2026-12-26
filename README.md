@@ -211,7 +211,8 @@ The full product lifecycle was verified **against this deployment** by `scripts/
 │   │   ├── wallet/        # Freighter + Stellar Wallets Kit integration
 │   │   ├── components/     # event card, QR ticket, check-in console, tx overlay…
 │   │   └── pages/          # Landing, Explore, EventDetail, Create, Tickets, Organizer, Profile
-│   └── vercel.json         # SPA rewrites
+│   └── vercel.json         # SPA rewrites (used when Root Directory = web)
+├── vercel.json              # deploy config: builds web/ from the repo root, serves web/dist + SPA fallback
 ├── scripts/testnet-smoke.sh # full-lifecycle verification against Testnet
 ├── docs/MIGRATION.md         # what changed from the Gno.land version, and why
 └── .env.example              # every variable, documented
@@ -260,11 +261,12 @@ See [.env.example](.env.example) for the complete, documented list. Summary: eve
 The frontend is a static Vite SPA — no server, no API keys:
 
 1. **Import** this repository on Vercel ("Add New → Project").
-2. **Root Directory**: `web`.
-3. Vercel auto-detects **Vite**; keep the defaults — build `npm run build`, output `dist`.
-4. **Environment variables**: none required (defaults point at the deployed Testnet contract). Optionally add any `VITE_*` overrides from [.env.example](.env.example) — set them for Production *and* Preview, then redeploy.
-5. Deploy. `web/vercel.json` already handles SPA routing (all paths serve `index.html`).
-6. After deploy, verify: open `/` (landing paints), then `/app/explore` (live events load from the chain), connect Freighter, and run one RSVP on Testnet end to end.
+2. **Keep every default** — Root Directory stays the repo root. The root [vercel.json](vercel.json) takes care of the rest: it installs and builds `web/`, serves `web/dist`, and applies the SPA fallback. (No more "vite: command not found" — that error happens when the root directory is misconfigured.)
+3. **Environment variables**: none required (defaults point at the deployed Testnet contract). Optionally add any `VITE_*` overrides from [.env.example](.env.example) — set them for Production *and* Preview, then redeploy.
+4. Deploy.
+5. After deploy, verify: open `/` (landing paints), then `/app/explore` (live events load from the chain), connect Freighter, and run one RSVP on Testnet end to end.
+
+Prefer dashboard settings? Setting Root Directory to `web` also works — `web/vercel.json` covers that setup. The two configs never conflict: Vercel only reads the `vercel.json` that sits in the active root directory.
 
 ## Honest limitations (what is NOT done or is mocked)
 
