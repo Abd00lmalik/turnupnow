@@ -10,7 +10,7 @@ views), the React frontend and `handoff.md`'s complete bug history.
 
 | Product rule (Gno version) | Stellar version |
 | --- | --- |
-| Deposit-backed RSVPs; exact deposit held by the contract | Same, via SAC `transfer_from` escrow (XLM or USDC). |
+| Deposit-backed RSVPs; exact deposit held by the contract | Same, via a nested SAC `transfer` escrow (XLM or USDC) inside the same single operation. |
 | One reservation per wallet per event (including historical states) | Same (`get_reservation` existence blocks re-reserving). |
 | Capacity enforced on-chain | Same (500-seat practical cap documented). |
 | First reservation locks the financial configuration | Same (`locked` flag; financial fields immutable by construction). |

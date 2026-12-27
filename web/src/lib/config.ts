@@ -35,13 +35,14 @@ export const CHAIN_ID =
 
 /**
  * Deployed TurnUp Soroban contract id (C...). Defaults to the live Testnet
- * deployment (nested-transfer pull pattern; single-operation transactions)
- * verified on-chain; set VITE_TURNUP_CONTRACT_ID to point at your own
- * deployment.
+ * deployment (transfer accounting + one-time event editing + permissionless
+ * settlement, verified on-chain against contract error codes #37/#38 and
+ * exact balance reconciliation); set VITE_TURNUP_CONTRACT_ID to point at
+ * your own deployment.
  */
 export const CONTRACT_ID =
   import.meta.env.VITE_TURNUP_CONTRACT_ID ??
-  "CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF";
+  "CDHCWPZFB4CY45TTQRWAZGJGD3ABV7PZNPI6RQRBLLKNDKR6TZZII2CF";
 
 /** Stellar explorer base (public). */
 export const EXPLORER_URL =

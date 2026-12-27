@@ -5,7 +5,7 @@
 **Tags:** `stellar` · `soroban` · `rust` · `react` · `typescript` · `web3` · `events` · `rsvp` · `xlm` · `usdc` · `freighter` · `blockchain` · `hackathon` · `smart-contracts` · `stellar-hacks`
 
 [![Stellar Testnet](https://img.shields.io/badge/network-Stellar%20Testnet-7c8cf8)](https://stellar.expert/explorer/testnet)
-[![Contract](https://img.shields.io/badge/contract-verified%20on--chain-34d399)](https://stellar.expert/explorer/testnet/contract/CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF)
+[![Contract](https://img.shields.io/badge/contract-verified%20on--chain-34d399)](https://stellar.expert/explorer/testnet/contract/CDHCWPZFB4CY45TTQRWAZGJGD3ABV7PZNPI6RQRBLLKNDKR6TZZII2CF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-8fa0bf)](LICENSE)
 [![CI](https://github.com/Abd00lmalik/turnupnow/actions/workflows/ci.yml/badge.svg)](https://github.com/Abd00lmalik/turnupnow/actions/workflows/ci.yml)
 
@@ -45,6 +45,22 @@ TurnUp is the radical-but-simple fix pioneered by its Gno.land predecessor, rebu
 - **Zero-attendance protection** — check-in activated but nobody scanned ⇒ all deposits refunded, policy overridden.
 - **Instant check-in refund, anti-replay** — a reservation can be checked in exactly once; a stale or forged QR reverts.
 - **Event check-in QR** — the organizer sets a high-entropy check-in secret at creation and may rotate it while the event is live; the contract's public `get_event_qr` view issues `turnup://checkin/<eventID>/<secret>`, guests scan it at the venue, and `check_in` verifies the secret on-chain — the original TurnUp QR model, unchanged.
+
+### One-time event editing (new)
+
+Creating an event no longer freezes the schedule forever: the organizer has **exactly one** update (`update_event`) they can spend while the event is still open — even after reservations exist — covering the name, description, location, online details and **all four schedule timestamps** (event time, reservation cutoff, check-in opening, end time) in a single operation. Financial commitments (deposit, capacity, policy, bond, asset) are immutable by construction. The allowance is enforced by the contract (`edit_used`; a second attempt reverts with `EditAlreadyUsed` #37), surfaced in the UI ("1 edit remaining" → "Edit used"), and the edit publishes a contract event so the frontend refreshes immediately.
+
+### Spot transfers with authoritative ownership (fixed)
+
+Transferring a spot used to leave a stale entry in the previous holder's index, so reserving again made "My Spots" render one reservation as two active spots. The contract now rewrites the bookkeeping atomically at acceptance: the reservation record **moves to the receiver**, the previous holder's index entry is **removed** (they are free to reserve again), and the transfer is recorded in a separate `events_transferred` log that My Spots shows as a distinct history section — never as an active spot. Exactly one wallet owns a reservation at any time, and the previous holder permanently loses the ability to check in or transfer that spot. Covered by the exact reproduction test (`transfer_then_reserve_shows_exactly_one_active_spot_per_wallet`) and verified on Testnet.
+
+### Universal QR validation (new)
+
+The scanner never blindly submits a check-in. Every scanned code is verified against the chain first: which event, its state (cancelled/settled/ended), the connected wallet's reservation ownership (including transferred-away spots), whether check-in has been opened, and whether the secret is current. Each outcome gets its own copy — "This QR code belongs to an event you haven't reserved a spot for.", "You have a reservation for this event, but check-in is not open yet." (with the scheduled time), "You transferred your reservation … Only the current owner can check in.", "This QR code is out of date" — and only an all-green verdict reaches a "Check in now" confirmation. The QR is never trusted as proof: the contract re-verifies every guard on-chain.
+
+### Settlement automation (new)
+
+Events settle without anyone having to remember: settlement is **permissionless** (any wallet, after the end time), the event page offers a one-click **"Settle this event now"** card to every visitor, and an optional stateless **keeper** (`scripts/settlement-keeper.sh`) polls and settles due events — with no custody, no admin rights and no way to alter outcomes. Organizer no-show is decided by on-chain state only (check-in never activated): every holder is refunded **and the bond is split among them**, deterministically, with nothing left locked. See [docs/SETTLEMENT.md](docs/SETTLEMENT.md) for the architecture, security model and costs.
 
 ## Architecture
 
@@ -149,15 +165,15 @@ stateDiagram-v2
 | `cancel_event` | organizer | Refunds every active reservation; bond split among them (remainder to earliest). |
 | `settle` | **anyone** | Permissionless after end time: organizer-failure, zero-attendance and no-show paths as described above. |
 | `rotate_checkin_secret` | organizer | Revokes printed/leaked QR codes while the event is live. |
-| `update_details` | organizer | Descriptive edits only; financial fields immutable (and locked after the first reservation). |
-| Reads: `get_event`, `list_events`, `get_reservation`, `events_by_organizer`, `events_by_holder`, `incoming_offer`, `event_count`, `get_event_qr` | anyone | Display-safe views; `get_event_qr` issues the check-in payload `turnup://checkin/<id>/<secret>` (the original product's model: the QR is displayed at the venue and its secret is verified at check-in). |
+| `update_event` | organizer | **ONE-TIME** edit: name, description, location and all four schedule timestamps in a single operation, only while the event is open; financial fields are immutable forever. A second attempt reverts with `EditAlreadyUsed` (#37). |
+| Reads: `get_event`, `list_events`, `get_reservation`, `events_by_organizer`, `events_by_holder`, `events_transferred`, `incoming_offer`, `event_count`, `get_event_qr` | anyone | Display-safe views; `get_event_qr` issues the check-in payload `turnup://checkin/<id>/<secret>` (the original product's model: the QR is displayed at the venue and its secret is verified at check-in). |
 
 **Security posture:** every state change requires `require_auth()` plus explicit identity checks where semantically required; Soroban execution is atomic and sequential per ledger entry so capacity/escrow cannot race; there is no reentrancy surface (synchronous, revert-on-fail calls); accounting uses checked i128 math and deterministic `Vec` ordering for splits; historical reservations permanently block re-reserving; TTLs are extended on every write.
 
-**Tests:** 12 unit/integration suites in `contracts/turnup/src/test.rs` — full lifecycle, every guard, all three policies with remainder math, bond distribution, transfers, wrong-secret and rotation rejection, replay rejection, permissionless settlement, read pagination, and the QR payload format.
+**Tests:** 17 unit/integration suites in `contracts/turnup/src/test.rs` — full lifecycle, every guard, all three policies with remainder math, bond distribution, the exact transfer-then-re-reserve reproduction (one active spot per wallet, transfer history log), accepted-transfer rights stripping, one-time editing (allowance, validation, lifecycle), wrong-secret and rotation rejection, replay rejection, permissionless settlement by unrelated wallets, idempotent double-settle with exact balance reconciliation, read pagination, and the QR payload format.
 
 ```bash
-cd contracts/turnup && cargo test          # 12 passed
+cd contracts/turnup && cargo test          # 17 passed
 cargo build --target wasm32v1-none --release
 ```
 
@@ -177,21 +193,34 @@ cargo build --target wasm32v1-none --release
 
 | | |
 | --- | --- |
-| Contract id | `CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF` |
+| Contract id | `CDHCWPZFB4CY45TTQRWAZGJGD3ABV7PZNPI6RQRBLLKNDKR6TZZII2CF` |
 | Network | Stellar Testnet (`Test SDF Network ; September 2015`) |
 | RPC | `https://soroban-testnet.stellar.org` |
-| Deployer | `GCGXE7TJZGBINLWQQJV5FYD3UXFBGS3E55SG` (dedicated Testnet wallet) |
-| Deploy link | [lab.stellar.org/r/testnet/contract/CD5YV7…](https://lab.stellar.org/r/testnet/contract/CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF) |
+| Deployer | `GCGXE7TJSZ7UWF6DR6QYDK4M3VTJZGBINLWQQJV5FYD3UXFBGS3E55SG` (the project's dedicated Testnet wallet) |
+| Deploy link | [lab.stellar.org/r/testnet/contract/CDHCWPZ…](https://lab.stellar.org/r/testnet/contract/CDHCWPZFB4CY45TTQRWAZGJGD3ABV7PZNPI6RQRBLLKNDKR6TZZII2CF) |
 
-The full product lifecycle was verified **against this deployment** by `scripts/testnet-smoke.sh` — **19/19 checks pass** (single-operation transactions throughout: the contract pulls escrowed funds via a nested SAC transfer, so no allowance step exists), covering: bond escrow, the `get_event_qr` payload format, deposit escrow, duplicate-reservation rejection, check-in window enforcement, non-organizer activation rejection, no-reservation check-in rejection, wrong-secret QR rejection (#24), instant guest check-in refund, replay rejection, non-organizer rotation rejection, QR rotation (payload follows), stale-QR rejection (#24), permissionless settlement, no-show deposit distribution, and bond return. Transactions from the verified lifecycle run, in run order:
+The full product lifecycle is verified by `scripts/testnet-smoke.sh` (create → QR → reserve → check-in with instant refund → replay rejection → rotation → permissionless settlement), and the three product fixes are verified end-to-end by **`scripts/testnet-verify-fixes.sh` — 30/30 checks pass** against this deployment, with per-stroop balance reconciliation and a final contract balance of exactly **zero**. What that run proves on-chain:
 
-- `47a3b431…` — [create event with escrowed 2 XLM bond + check-in secret (single operation)](https://stellar.expert/explorer/testnet/tx/47a3b431b20ccc1c74ebe2e3f8bc6e3b021b5e0af8fa51f734df233a47ca4227)
-- `41703218…` — [guest reserve: 1 XLM escrowed (single operation, no approve)](https://stellar.expert/explorer/testnet/tx/417032182d3f3b2438845f8bde5807c007199ea310fc4a67916f3fa7f1886be1)
-- `f6974da7…` — [second guest (no-show) reserves](https://stellar.expert/explorer/testnet/tx/f6974da71ef07f12861e186e46ce8faca69926eed982c0faef2de4f91903772e)
-- `a2dfbd19…` — [activate check-in](https://stellar.expert/explorer/testnet/tx/a2dfbd19575babd0dd2316789ca4665325705af39e1da56117678b75063b39a0)
-- `77114423…` — [guest checks in by scanning the event QR; the deposit refunds in the same transaction](https://stellar.expert/explorer/testnet/tx/771144235a1c30721b1f840c945190e1aad1882ca987e06a73a6273c02d35913)
-- `4d54c14c…` — [organizer rotates the check-in secret (stale QR revoked)](https://stellar.expert/explorer/testnet/tx/4d54c14c804e3ecc18e56a8353e4e222f7347d25cacda3f2643cdb515581cfa2)
-- `0623fe3d…` — [permissionless settlement: no-show deposit to the attendee, bond returned](https://stellar.expert/explorer/testnet/tx/0623fe3de079627b8f74cc72b514a88ad11e37d0a9cd4fa63e3efa220e89f0cf)
+- **One-time editing**: `update_event` applied once (name + description + all four timestamps), `edit_used` flipped on-chain, a second attempt reverted with `EditAlreadyUsed` (#37) — and the *edited* schedule was enforced (check-in opened at the new time, not the original one).
+- **Transfer accounting** (the reported duplicate-spots defect): after g1 transferred to g2 and g2 accepted, g1's holder index listed the event **0 times**, g1's transfer log recorded it, and after re-reserving, the index listed it **exactly once**; `reserved_count` reconciled at 2; the re-reserved spot stayed transferable.
+- **Check-in security**: the contract-issued QR format, instant refund in the same transaction (+9,971,973 stroops after the wallet's fee), replay rejection (#20), forged/rotated-secret rejection (#24).
+- **Organizer no-show settlement** (the reported undistributed-bond defect): with check-in never activated, an *unrelated* wallet settled; every holder received deposit + bond share (20,000,000 stroops each); the organizer's balance did not move by a single stroop; outcome `ORGANIZER_FAILED`; a second settle was rejected (#27).
+- **Completed settlement**: the no-show's deposit went to the attendee, the bond returned to the organizer, outcome `COMPLETED`, and the contract ended with **0 stroops** — nothing locked, nothing lost.
+
+Real transactions from that run, in order (`stellar.expert` links):
+
+- [`502e5452…` — create event #5 (transfer + one-time-edit scenario; 2 XLM bond escrowed)](https://stellar.expert/explorer/testnet/tx/502e54524362d298e420187a294e1bcc45ea853850a326df391e9b81f580fbc0)
+- [`8c24e8fe…` — create event #6 (the organizer will never activate check-in)](https://stellar.expert/explorer/testnet/tx/8c24e8fea471e677aa67faaba20fd750f077a041006fe6cfa712883fe5dee368)
+- [`35aac07a…` — update_event: the organizer's ONE edit (all 7 fields, schedule shifted)](https://stellar.expert/explorer/testnet/tx/35aac07a1c7d20fba30c0ed3b02223877eddd35e35659c2db335f561ab06fecf)
+- [`7da4c753…` — g1 reserves a spot (1 XLM escrowed)](https://stellar.expert/explorer/testnet/tx/7da4c753c78389140bb20d278a8a9d7d82b086d69363f2a67bf2c70b1fc58cb4)
+- [`413d4b8c…` — g1 offers the spot to g2](https://stellar.expert/explorer/testnet/tx/413d4b8c7764401526519b5748aaf2a79761f7a9c3b5d8ab7cc986852c7aa7e5)
+- [`2e46f148…` — g2 accepts: ownership moves, g1's index entry is removed atomically](https://stellar.expert/explorer/testnet/tx/2e46f14827063180d33d2078c96bd8452d7c6216a05e4712e745244a8c377894)
+- [`594c63db…` — g1 re-reserves a NEW spot in the same event (the exact reported reproduction)](https://stellar.expert/explorer/testnet/tx/594c63dbb6556b391ff9f82351d2d607fbe2f47efa0ffa96ea77d734854666ac)
+- [`bc5528a4…` — second wallet reserves on the no-show event #6](https://stellar.expert/explorer/testnet/tx/bc5528a4b4cf37d5db48f426d07ed9368afd2d70538ed658468cc3daea5a4ae4)
+- [`09ddd60d…` — organizer activates check-in on event #5 (at the EDITED time)](https://stellar.expert/explorer/testnet/tx/09ddd60ddeac246b2b8e59c7fef416877d1b861b563e5c25b41a40a33ffc5fcd)
+- [`5e5e9590…` — g2 checks in by scanning the event QR; the deposit refunds in the same transaction](https://stellar.expert/explorer/testnet/tx/5e5e95902e8641f31a96498aadd0bf45da758785ff05526e7f5965bbb66dc3ca)
+- [`90cca9fe…` — PERMISSIONLESS settle of the no-show event #6 by an unrelated wallet: refunds + bond split among holders; the organizer received nothing](https://stellar.expert/explorer/testnet/tx/90cca9fea7bc71fd6a0c17b2d15095e04b62d198b3919cc047c3e2e366130760)
+- [`473ae47c…` — PERMISSIONLESS settle of event #5: no-show deposit to the attendee, bond back to the organizer; contract balance → 0](https://stellar.expert/explorer/testnet/tx/473ae47cb3ce69d4c489aebd6cdf5c41ab920faf109a72faa555f6292d146dc7)
 
 ## Repository layout
 
@@ -199,8 +228,7 @@ The full product lifecycle was verified **against this deployment** by `scripts/
 ├── contracts/turnup/        # Soroban contract (Rust) + tests
 │   ├── Cargo.toml
 │   └── src/{lib.rs, test.rs}
-├── web/                     # The app — the ORIGINAL TurnUp frontend, copied
-│                            #   bit-for-bit from the Gno.land repository
+├── web/                     # The app — the TurnUp frontend (Stellar-native)
 │   ├── src/
 │   │   ├── features/        # landing sections, home, explore, event detail,
 │   │   │                    #   manage, create, my spots, dashboard, profile,
@@ -219,9 +247,13 @@ The full product lifecycle was verified **against this deployment** by `scripts/
 │   │   └── styles/          # design tokens + base (Tailwind 4 + tokens.css)
 │   └── vercel.json          # SPA rewrites (used when Root Directory = web)
 ├── vercel.json              # deploy config: builds web/ from the repo root, serves web/dist + SPA fallback
-├── scripts/testnet-smoke.sh # full-lifecycle verification against Testnet
-├── docs/MIGRATION.md         # what changed from the Gno.land version, and why
-└── .env.example              # every variable, documented
+├── scripts/testnet-smoke.sh        # full-lifecycle verification against Testnet
+├── scripts/testnet-verify-fixes.sh  # on-chain verification of the transfer/
+│                                   #   one-time-edit/no-show-bond fixes
+├── scripts/settlement-keeper.sh     # optional permissionless settlement poller
+├── docs/SETTLEMENT.md               # settlement automation architecture
+├── docs/MIGRATION.md                # what changed from the Gno.land version, and why
+└── .env.example                     # every variable, documented
 ```
 
 ## Local setup
@@ -241,10 +273,11 @@ npm install
 npm run dev        # http://localhost:5173
 npm run build      # tsc + vite production build
 
-# 3. Verify the deployed contract yourself (full lifecycle, 20 checks)
+# 3. Verify the deployed contract yourself
 #    (generate throwaway testnet keys, fund them via friendbot, export them)
 cd web
-bash ../scripts/testnet-smoke.sh
+bash ../scripts/testnet-smoke.sh            # full lifecycle: 20 checks
+bash ../scripts/testnet-verify-fixes.sh     # the transfer/edit/no-show-bond fixes
 ```
 
 Requirements: Rust 1.85+ with the `wasm32v1-none` target, `stellar-cli` ≥ 22 (for deploys and the smoke script), Node 18+.
@@ -257,10 +290,10 @@ See [.env.example](.env.example) for the complete, documented list. Summary: eve
 
 | Layer | What | Status |
 | --- | --- | --- |
-| Contract unit/integration | 12 suites: lifecycle, guards, policies + remainder math, bond splits, transfers, replay/nounce, permissionless settle, pagination | ✅ `cargo test` — 12 passed |
-| Contract build | `wasm32v1-none` release build | ✅ 73 KB optimized wasm |
-| Frontend | 20 suites / 169 tests (vitest, jsdom): hooks, wallet adapter, create/explore/detail/manage/scan journeys, formatting, categorization, preview data + `tsc --strict` + production build | ✅ all green |
-| **Live Testnet** | `scripts/testnet-smoke.sh` full product lifecycle against the deployed contract | ✅ **20/20** (with real tx hashes above) |
+| Contract unit/integration | 17 suites: lifecycle, guards, policies + remainder math, bond splits, the transfer-then-re-reserve reproduction, rights stripping, one-time editing, replay/nounce, permissionless + idempotent settle with exact reconciliation, pagination | ✅ `cargo test` — 17 passed |
+| Contract build | `wasm32v1-none` release build | ✅ 79 KB optimized wasm |
+| Frontend | 22 suites / 196 tests (vitest, jsdom): hooks, wallet adapter, create/explore/detail/manage/scan journeys, the QR-validation scenarios A–G + stale-QR, the one-time-edit modal, My Spots ownership sections, formatting, categorization, preview data + `tsc --strict` + production build | ✅ all green |
+| **Live Testnet** | `scripts/testnet-smoke.sh` full product lifecycle, plus `scripts/testnet-verify-fixes.sh` — the transfer-accounting / one-time-edit / organizer-no-show-bond scenarios with per-stroop balance reconciliation | ✅ **all checks pass** (real tx hashes below) |
 
 ## Deploying to Vercel (user-managed)
 
@@ -282,7 +315,7 @@ Prefer dashboard settings? Setting Root Directory to `web` also works — `web/v
 - Settlement executes all payouts in a single transaction, so capacity is capped at 500 (practical Soroban budget); chunked settlement is future work for stadium-scale events.
 - USDC on **Testnet** uses Circle's testnet issuer, whose distribution is faucet/allowlist-gated; the app displays true on-chain balances (zero without a trustline). Adding a trustline from inside the app is not implemented — use your wallet.
 - Camera scanning uses `jsQR` with a manual paste path (exactly as in the original); on browsers without camera access the manual path is the only option.
-- Organizer editability is limited to descriptive fields (`update_details`); event deletion does not exist by design (financial events are immutable history).
+- Organizer editability is a **one-time** full schedule update (`update_event`: name, description, location + the four timestamps, only before check-in begins); event deletion does not exist by design (financial events are immutable history).
 
 ## Credits
 

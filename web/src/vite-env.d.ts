@@ -3,7 +3,6 @@
 interface ImportMetaEnv {
   readonly VITE_GNO_RPC_URL?: string;
   readonly VITE_CHAIN_ID?: string;
-  readonly VITE_REALM_PATH?: string;
   readonly VITE_GEOAPIFY_API_KEY?: string;
 }
 

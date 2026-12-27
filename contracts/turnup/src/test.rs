@@ -794,12 +794,25 @@ fn list_events_pagination_and_indexes() {
     assert!(held.contains(&1));
 }
 
+// ---------------------------------------------------------------------------
+// One-time event editing (update_event)
+// ---------------------------------------------------------------------------
+
+/// Valid new schedule for update_event: everything shifted by +100s.
+const NEW_EVENT_TIME: u64 = EVENT_TIME + 100;
+const NEW_CUTOFF: u64 = CUTOFF + 100;
+const NEW_CHECKIN_OPEN: u64 = CHECKIN_OPEN + 100;
+const NEW_END: u64 = END + 100;
+
 #[test]
-fn update_details_guards() {
+fn update_event_uses_one_time_allowance() {
     let env = Env::default();
     let ctx = setup(&env);
     let env = ctx.env;
     let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    // Allowance is initially available.
+    assert_eq!(ctx.client.get_event(&id).edit_used, false);
 
     // Not the organizer.
     let name = SString::from_str(env, "Renamed");
@@ -807,31 +820,336 @@ fn update_details_guards() {
     let loc = SString::from_str(env, "New venue");
     let online = SString::from_str(env, "");
     assert_eq!(
-        ctx.client
-            .try_update_details(&ctx.outsider, &id, &name, &desc, &loc, &online, &EVENT_TIME),
+        ctx.client.try_update_event(
+            &ctx.outsider, &id, &name, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
         Err(Ok(Error::OnlyOrganizer))
     );
 
-    ctx.client
-        .update_details(&ctx.organizer, &id, &name, &desc, &loc, &online, &EVENT_TIME);
+    // The organizer's ONE update changes descriptive fields and all four
+    // schedule timestamps at once.
+    ctx.client.update_event(
+        &ctx.organizer, &id, &name, &desc, &loc, &online,
+        &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+    );
     let view = ctx.client.get_event(&id);
     assert_eq!(view.name, SString::from_str(env, "Renamed"));
     assert_eq!(view.description, SString::from_str(env, "New description"));
+    assert_eq!(view.location, SString::from_str(env, "New venue"));
+    assert_eq!(view.event_time, NEW_EVENT_TIME);
+    assert_eq!(view.reservation_cutoff, NEW_CUTOFF);
+    assert_eq!(view.checkin_open, NEW_CHECKIN_OPEN);
+    assert_eq!(view.end_time, NEW_END);
+    assert_eq!(view.edit_used, true);
 
-    // Empty name rejected.
+    // The allowance is consumed: every further edit is rejected - even an
+    // identical, valid one.
+    assert_eq!(
+        ctx.client.try_update_event(
+            &ctx.organizer, &id, &name, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
+        Err(Ok(Error::EditAlreadyUsed))
+    );
+    // Also rejected before any state change: a validation failure must not
+    // consume the allowance.
+    let id2 = create_default_event(&ctx, &ctx.organizer, 5);
     let empty = SString::from_str(env, "");
     assert_eq!(
-        ctx.client
-            .try_update_details(&ctx.organizer, &id, &empty, &desc, &loc, &online, &EVENT_TIME),
+        ctx.client.try_update_event(
+            &ctx.organizer, &id2, &empty, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
         Err(Ok(Error::NameRequired))
     );
+    assert_eq!(ctx.client.get_event(&id2).edit_used, false);
+}
 
-    // Terminal events cannot be updated.
-    set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id);
+#[test]
+fn update_event_validates_schedule() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let env = ctx.env;
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    let name = SString::from_str(env, "Renamed");
+    let desc = SString::from_str(env, "d");
+    let loc = SString::from_str(env, "v");
+    let online = SString::from_str(env, "");
+    let upd = |et: &u64, c: &u64, co: &u64, e: &u64| {
+        ctx.client.try_update_event(
+            &ctx.organizer, &id, &name, &desc, &loc, &online, et, c, co, e,
+        )
+    };
+
+    // No venue at all.
     assert_eq!(
-        ctx.client
-            .try_update_details(&ctx.organizer, &id, &name, &desc, &loc, &online, &EVENT_TIME),
+        ctx.client.try_update_event(
+            &ctx.organizer, &id, &name, &desc,
+            &SString::from_str(env, ""), &SString::from_str(env, ""),
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
+        Err(Ok(Error::VenueOrOnlineRequired))
+    );
+    // event_time == 0 and event_time > end_time.
+    assert_eq!(upd(&0, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END), Err(Ok(Error::EventTimeInvalid)));
+    assert_eq!(
+        upd(&(NEW_END + 1), &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END),
+        Err(Ok(Error::EventTimeInvalid))
+    );
+    // end_time <= checkin_open and checkin_open == 0.
+    assert_eq!(
+        upd(&NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_END, &NEW_END),
+        Err(Ok(Error::CheckinWindowInvalid))
+    );
+    assert_eq!(
+        upd(&NEW_EVENT_TIME, &NEW_CUTOFF, &0, &NEW_END),
+        Err(Ok(Error::CheckinWindowInvalid))
+    );
+    // Cutoff not in the future / after check-in open. (An end time at or
+    // before `now` is unreachable here by construction: the cutoff must be
+    // in the future AND <= check-in_open < end_time, so a stale end time is
+    // always rejected earlier as CutoffMustBeFuture - the stricter rule.)
+    assert_eq!(upd(&NEW_EVENT_TIME, &T0, &NEW_CHECKIN_OPEN, &NEW_END), Err(Ok(Error::CutoffMustBeFuture)));
+    assert_eq!(
+        upd(&NEW_EVENT_TIME, &(NEW_CHECKIN_OPEN + 1), &NEW_CHECKIN_OPEN, &NEW_END),
+        Err(Ok(Error::CutoffAfterCheckinOpen))
+    );
+
+    // None of the rejected updates consumed the allowance.
+    assert_eq!(ctx.client.get_event(&id).edit_used, false);
+
+    // A successful update is possible after the reservations exist (the
+    // edit is allowed while the event is open, even with holders).
+    reserve_ok(&ctx, &ctx.g1, &id);
+    ctx.client.update_event(
+        &ctx.organizer, &id, &name, &desc, &loc, &online,
+        &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+    );
+    // Existing reservations remain active and valid under the new schedule.
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g1).state, RES_ACTIVE);
+}
+
+#[test]
+fn update_event_blocked_after_lifecycle_advances() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let env = ctx.env;
+    let name = SString::from_str(env, "Renamed");
+    let desc = SString::from_str(env, "d");
+    let loc = SString::from_str(env, "v");
+    let online = SString::from_str(env, "");
+
+    // Once check-in has begun, editing is impossible.
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+    set_time(ctx.env, CHECKIN_OPEN);
+    ctx.client.activate_checkin(&ctx.organizer, &id);
+    assert_eq!(
+        ctx.client.try_update_event(
+            &ctx.organizer, &id, &name, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
+        Err(Ok(Error::EditRequiresOpen))
+    );
+
+    // Cancelled and settled events are terminal.
+    set_time(ctx.env, T0);
+    let id2 = create_default_event(&ctx, &ctx.organizer, 5);
+    ctx.client.cancel_event(&ctx.organizer, &id2);
+    assert_eq!(
+        ctx.client.try_update_event(
+            &ctx.organizer, &id2, &name, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
         Err(Ok(Error::NotOrganizerOrTerminal))
+    );
+
+    let id3 = create_default_event(&ctx, &ctx.organizer, 5);
+    set_time(ctx.env, END + 1);
+    ctx.client.settle(&ctx.outsider, &id3);
+    assert_eq!(
+        ctx.client.try_update_event(
+            &ctx.organizer, &id3, &name, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
+        Err(Ok(Error::NotOrganizerOrTerminal))
+    );
+
+    // Unknown event.
+    assert_eq!(
+        ctx.client.try_update_event(
+            &ctx.organizer, &999, &name, &desc, &loc, &online,
+            &NEW_EVENT_TIME, &NEW_CUTOFF, &NEW_CHECKIN_OPEN, &NEW_END,
+        ),
+        Err(Ok(Error::EventNotFound))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Spot-transfer accounting (the reported My Spots duplication defect)
+// ---------------------------------------------------------------------------
+
+/// The exact reported reproduction: A joins, transfers to B, B accepts,
+/// A reserves again, then A opens My Spots. On-chain, A must hold exactly
+/// ONE active spot (the new one) and the transferred spot must belong to
+/// B only - no duplicated index entries, no phantom active spots.
+#[test]
+fn transfer_then_reserve_shows_exactly_one_active_spot_per_wallet() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let id = create_default_event(&ctx, &ctx.organizer, 3);
+    reserve_ok(&ctx, &ctx.g1, &id); // A = g1
+    ctx.client.offer_transfer(&ctx.g1, &id, &ctx.g2); // offer to B = g2
+    ctx.client.accept_transfer(&ctx.g2, &id); // B accepts
+
+    // After the accepted transfer the previous holder has NO active spot:
+    // no reservation record and no holder-index entry for this event.
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g1).state, 0);
+    let g1_ids = ctx.client.events_by_holder(&ctx.g1);
+    assert_eq!(g1_ids.len(), 0);
+    // ...but a transferred history entry exists (never an active spot).
+    let tlog = ctx.client.events_transferred(&ctx.g1);
+    assert_eq!(tlog.len(), 1);
+    assert!(tlog.contains(&id));
+
+    // B owns the reservation (exactly one current owner).
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g2).state, RES_ACTIVE);
+    assert!(ctx.client.events_by_holder(&ctx.g2).contains(&id));
+    assert_eq!(ctx.client.events_transferred(&ctx.g2).len(), 0);
+
+    // A reserves another spot in the same event (allowed: A holds nothing).
+    reserve_ok(&ctx, &ctx.g1, &id);
+
+    // THE BUG (previously): A's holder index kept the stale entry, so the
+    // re-reserve duplicated it and My Spots rendered TWO active spots.
+    // Now: exactly one index entry per event per wallet.
+    let g1_ids = ctx.client.events_by_holder(&ctx.g1);
+    assert_eq!(g1_ids.len(), 1);
+    assert!(g1_ids.contains(&id));
+    // The reservation under that single entry is A's NEW spot, active.
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g1).state, RES_ACTIVE);
+    // B still owns the other spot.
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g2).state, RES_ACTIVE);
+
+    // Accounting reconciles: 2 reservations, 2 escrowed deposits, bond.
+    let view = ctx.client.get_event(&id);
+    assert_eq!(view.reserved_count, 2);
+    assert_eq!(
+        ctx.token.balance(&ctx.contract_id),
+        2 * DEPOSIT + BOND
+    );
+
+    // The new spot remains transferable (A can offer it), and the
+    // transferred spot is transferable only by B, its current owner.
+    ctx.client.offer_transfer(&ctx.g1, &id, &ctx.g3);
+    ctx.client.revoke_transfer_offer(&ctx.g1, &id);
+    ctx.client.offer_transfer(&ctx.g2, &id, &ctx.outsider);
+    ctx.client.revoke_transfer_offer(&ctx.g2, &id);
+
+    // Settlement pays every holder exactly what they are owed: deposits
+    // back to both, bond split in first-acquisition order [g2, g1].
+    let g1_before = ctx.token.balance(&ctx.g1);
+    let g2_before = ctx.token.balance(&ctx.g2);
+    let org_before = ctx.token.balance(&ctx.organizer);
+    set_time(ctx.env, END + 1);
+    ctx.client.settle(&ctx.outsider, &id); // permissionless
+    assert_eq!(ctx.token.balance(&ctx.g1), g1_before + DEPOSIT + 1);
+    assert_eq!(ctx.token.balance(&ctx.g2), g2_before + DEPOSIT + 2);
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before);
+    // Nothing remains locked in the contract.
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 0);
+}
+
+/// An accepted transfer permanently strips the previous holder's ability to
+/// use or transfer THAT reservation, while leaving them free to reserve a
+/// new spot if capacity permits.
+#[test]
+fn accepted_transfer_strips_previous_holder_rights() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    reserve_ok(&ctx, &ctx.g1, &id);
+    ctx.client.offer_transfer(&ctx.g1, &id, &ctx.g2);
+    ctx.client.accept_transfer(&ctx.g2, &id);
+
+    // The previous holder cannot offer, revoke or re-accept that spot.
+    assert_eq!(
+        ctx.client.try_offer_transfer(&ctx.g1, &id, &ctx.g3),
+        Err(Ok(Error::NoReservation))
+    );
+    assert_eq!(
+        ctx.client.try_revoke_transfer_offer(&ctx.g1, &id),
+        Err(Ok(Error::NoReservation))
+    );
+    assert_eq!(
+        ctx.client.try_accept_transfer(&ctx.g1, &id),
+        Err(Ok(Error::NoPendingOffer))
+    );
+    // Check-in with the old holder is impossible once check-in opens.
+    set_time(ctx.env, CHECKIN_OPEN);
+    ctx.client.activate_checkin(&ctx.organizer, &id);
+    assert_eq!(
+        ctx.client.try_check_in(&ctx.g1, &id, &SString::from_str(ctx.env, SECRET)),
+        Err(Ok(Error::NoReservation))
+    );
+    // The current owner checks in normally and is refunded.
+    check_in_ok(&ctx, &id, &ctx.g2);
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g2).state, RES_CHECKED_IN);
+
+    // ...and the previous holder may make a NEW reservation afterwards
+    // (fresh event: check-in already activated on the first one; reset the
+    // clock so the new event's cutoff is in the future).
+    set_time(ctx.env, T0);
+    let id2 = create_default_event(&ctx, &ctx.organizer, 5);
+    reserve_ok(&ctx, &ctx.g1, &id2);
+    assert_eq!(ctx.client.get_reservation(&id2, &ctx.g1).state, RES_ACTIVE);
+    // Still exactly one holder-index entry for the new event.
+    let g1_ids = ctx.client.events_by_holder(&ctx.g1);
+    assert_eq!(g1_ids.len(), 1);
+    assert!(g1_ids.contains(&id2));
+}
+
+/// Transfers are never double-counted in the receiver's index either: a
+/// wallet that received a transfer, transferred it away and received another
+/// spot for the same event still sees exactly one entry.
+#[test]
+fn transfer_roundtrip_never_duplicates_holder_index() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    reserve_ok(&ctx, &ctx.g1, &id);
+    ctx.client.offer_transfer(&ctx.g1, &id, &ctx.g2);
+    ctx.client.accept_transfer(&ctx.g2, &id); // g2 owns it now
+
+    // g2 passes it on to g3; g2's entry is cleaned out.
+    ctx.client.offer_transfer(&ctx.g2, &id, &ctx.g3);
+    ctx.client.accept_transfer(&ctx.g3, &id);
+    assert_eq!(ctx.client.events_by_holder(&ctx.g2).len(), 0);
+    assert!(ctx.client.events_transferred(&ctx.g2).contains(&id));
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g3).state, RES_ACTIVE);
+
+    // A wallet holding a reservation can neither be offered a second spot
+    // for the same event, nor accept a pending offer after reserving.
+    // g3's spot is offered to g2 first (g2 currently holds nothing).
+    ctx.client.offer_transfer(&ctx.g3, &id, &ctx.g2);
+    // ...then g2 acquires a spot by reserving - and the pending acceptance
+    // must now fail: one wallet can never hold two spots for one event.
+    reserve_ok(&ctx, &ctx.g2, &id);
+    assert_eq!(
+        ctx.client.try_accept_transfer(&ctx.g2, &id),
+        Err(Ok(Error::TransferTargetHasReservation))
+    );
+    ctx.client.revoke_transfer_offer(&ctx.g3, &id);
+    assert_eq!(ctx.client.events_by_holder(&ctx.g2).len(), 1);
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g2).state, RES_ACTIVE);
+    // A direct offer to a wallet that already holds a reservation is
+    // rejected at offer time as well.
+    assert_eq!(
+        ctx.client.try_offer_transfer(&ctx.g3, &id, &ctx.g2),
+        Err(Ok(Error::TransferTargetHasReservation))
     );
 }

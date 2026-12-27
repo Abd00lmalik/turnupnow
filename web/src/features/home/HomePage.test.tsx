@@ -17,7 +17,7 @@ import { EventStatus, EventOutcome } from "@/lib/stellar/constants";
  * come first; the list shows five at a time with Show More.
  *
  * Owner-approved rule (2026-12-13, refined by Phase 3): the labeled
- * sample events appear ONLY when the realm has no real events at all
+ * sample events appear ONLY when the chain has no real events at all
  * (or they cannot be read) - any real event in the winning priority
  * category replaces them.
  */
@@ -54,6 +54,7 @@ function makeEvent(overrides: Partial<EventInfo>): EventInfo {
     status: EventStatus.Open,
     outcome: EventOutcome.None,
     locked: true,
+    editsUsed: false,
     ...overrides,
   };
 }
@@ -254,7 +255,7 @@ describe("HomePage What's on states", () => {
     });
   });
 
-  it("shows the labeled sample events when the realm has nothing (never a dead landing)", () => {
+  it("shows the labeled sample events when the chain has nothing (never a dead landing)", () => {
     setWindow([], { totalKnown: 0 });
     render(ui());
 

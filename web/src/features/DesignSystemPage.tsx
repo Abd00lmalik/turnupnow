@@ -127,8 +127,8 @@ export function DesignSystemPage() {
           <Input label="Deposit amount" suffixNode="XLM" defaultValue="5" />
           <Input
             label="Beneficiary address"
-            placeholder="g1…"
-            error={demoError ? "Enter a valid g1… address" : undefined}
+            placeholder="G…"
+            error={demoError ? "Enter a valid Stellar address" : undefined}
           />
           <Input label="With hint" hint="Shown under the field" />
           <Input label="Disabled" disabled defaultValue="read only" />

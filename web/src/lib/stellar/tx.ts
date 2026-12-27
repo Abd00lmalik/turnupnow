@@ -1,9 +1,9 @@
 /**
  * Live transaction layer - maps every UI action to its contract entry
  * point with arguments exactly as `contracts/turnup` declares them. This
- * is the Stellar replacement for the original realm-call layer, keeping
- * the same public shapes the hooks consume (TxResult + per-action
- * builders + generateCheckInSecret).
+ * is the Stellar replacement for the Gno.land predecessor's realm-call
+ * layer, keeping the same public shapes the hooks consume (TxResult +
+ * per-action builders + generateCheckInSecret).
  *
  * No financial rules are computed here; amounts come from contract reads
  * (event.depositStroops).
@@ -44,8 +44,9 @@ import {
   WalletSilentError,
 } from "@/lib/wallet/freighter";
 
-/** One contract invocation, as the app builds it. Mirrors the original
- *  RealmCall: target function, argument list. Escrowed funds (deposit or
+/** One contract invocation, as the app builds it. Mirrors the Gno.land
+ *  predecessor's RealmCall: target function, argument list. Escrowed
+ *  funds (deposit or
  *  bond) are pulled by the contract itself via a nested SAC transfer covered
  *  by the user's single signature — no allowance operation is needed because
  *  the Soroban RPC simulates one operation per transaction. */
@@ -141,6 +142,8 @@ const CONTRACT_ERRORS: Record<number, string> = {
   34: "Multiple holders offered to this wallet; ask one of them to revoke.",
   35: "The event is terminal and cannot be updated.",
   36: "The check-in secret must be between 8 and 64 characters.",
+  37: "The one-time edit for this event was already used.",
+  38: "The event can no longer be edited (check-in has begun).",
 };
 
 export function describeContractError(code: number | null): string {
@@ -350,8 +353,8 @@ export async function confirmTransaction(
 /** Reserve: the guest escrows exactly the deposit (from contract data),
  *  in the event's deposit asset; the contract pulls it via nested transfer
  *  in one signed operation. The deposit/asset parameters are kept for
- *  interface parity with the original RealmCall shape (the contract, not
- *  the app, is the source of truth for the amount actually moved). */
+ *  interface parity with the predecessor's RealmCall shape (the contract,
+ *  not the app, is the source of truth for the amount actually moved). */
 export function txReserve(
   from: string,
   eventId: number,
@@ -438,6 +441,43 @@ export function txCancelEvent(from: string, eventId: number): ContractCall {
     func: "cancel_event",
     args: async () => [scAddress(from), scU32(eventId)],
     approvalLabel: "Cancel the event and refund everyone",
+  };
+}
+
+/** The organizer's ONE-TIME event update (update_event): descriptive fields
+ *  plus all four schedule timestamps in a single operation. Financial fields
+ *  are immutable on-chain and are intentionally absent. */
+export interface UpdateEventArgs {
+  eventId: number;
+  name: string;
+  description: string;
+  location: string;
+  onlineDetails: string;
+  eventTime: number;
+  reservationCutoff: number;
+  checkInOpen: number;
+  endTime: number;
+}
+
+export function txUpdateEvent(
+  from: string,
+  a: UpdateEventArgs,
+): ContractCall {
+  return {
+    func: "update_event",
+    args: async () => [
+      scAddress(from),
+      scU32(a.eventId),
+      scStr(a.name),
+      scStr(a.description),
+      scStr(a.location),
+      scStr(a.onlineDetails),
+      scU64(a.eventTime),
+      scU64(a.reservationCutoff),
+      scU64(a.checkInOpen),
+      scU64(a.endTime),
+    ],
+    approvalLabel: "Update your event (uses your one edit)",
   };
 }
 

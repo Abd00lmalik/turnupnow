@@ -8,13 +8,13 @@ import type { AssetCode } from "@/lib/stellar/constants";
 /**
  * Mutation hooks - every state-changing user action goes through here.
  *
- * Each action signs the matching realm entry point with Adena and then
- * follows the shared transaction lifecycle (see submitContractTx): the
- * wallet's commit evidence (Adena broadcasts and waits for the block)
- * confirms the transaction immediately; a hash-only wallet response falls
- * back to the bounded RPC confirmation. Failed execution and confirmation
- * timeouts throw, so the UI can never show success for a failed or
- * unconfirmed transaction.
+ * Each action signs the matching Soroban contract entry point with
+ * Freighter and then follows the shared transaction lifecycle (see
+ * submitContractTx): the wallet's commit evidence confirms the
+ * transaction immediately; a hash-only wallet response falls back to the
+ * bounded RPC confirmation. Failed execution and confirmation timeouts
+ * throw, so the UI can never show success for a failed or unconfirmed
+ * transaction.
  *
  * A committed transaction and the data refresh that follows are separate
  * steps: after a commit the caches are invalidated and the wallet balance
@@ -22,13 +22,13 @@ import type { AssetCode } from "@/lib/stellar/constants";
  * next poll catches up - a committed transaction is never reported as
  * failed because the display refresh was slow.
  *
- * CHAIN-EFFECT RESCUE (Phase 1): the chain - not the wallet's callback -
- * is the source of truth for whether an action landed. When the wallet
- * approves and broadcasts but never reports back (the owner-reported
- * production freeze: the transaction was on-chain while the app sat on
- * its loading state), a read-only watchdog (withChainRescue) starts
- * polling the realm after RECOVERY_GRACE_MS and resolves the action as
- * soon as the expected effect appears on-chain. Every rescue requires a
+ * CHAIN-EFFECT RESCUE: the chain - not the wallet's callback - is the
+ * source of truth for whether an action landed. When the wallet approves
+ * and broadcasts but never reports back (the owner-reported production
+ * freeze: the transaction was on-chain while the app sat on its loading
+ * state), a read-only watchdog (withChainRescue) starts polling the
+ * contract after RECOVERY_GRACE_MS and resolves the action as soon as
+ * the expected effect appears on-chain. Every rescue requires a
  * pre-submit snapshot proving the effect did NOT exist before, only ever
  * accepts a false->true transition, and never signs or resubmits
  * anything. Definite failures surface immediately with the real reason.
@@ -80,7 +80,7 @@ export function describeTxError(err: unknown): TxOutcomeToast {
     return {
       tone: "error",
       title: "The transaction failed on-chain",
-      description: message || "The realm rejected the operation.",
+      description: message || "The contract rejected the operation.",
     };
   }
   if (/network time|did not answer in time/i.test(message)) {
@@ -122,12 +122,12 @@ const DISCOVERY_BUDGET_MS = 15_000;
 const DISCOVERY_RETRY_BUDGET_MS = 8_000;
 const DISCOVERY_INTERVAL_MS = 2_000;
 
-/** Silence before the parallel chain watchdog starts asking the realm
+/** Silence before the parallel chain watchdog starts asking the contract
  * (read-only) whether the creation already landed while the wallet
  * still has not reported back. A healthy wallet answers within a few
  * seconds; silence beyond this usually means the wallet approved and
  * broadcast but will never call back (the owner-reported mobile-wallet
- * freeze) - so the realm itself is asked instead. */
+ * freeze) - so the contract itself is asked instead. */
 export const RECOVERY_GRACE_MS = 25_000;
 /** Pause between chain-watchdog passes. */
 const RECOVERY_PASS_PAUSE_MS = 2_000;
@@ -137,7 +137,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /**
  * Chain-effect rescue for ANY wallet-authorized action (Phase 1 core).
  *
- * The reported production freeze: the user approves in Adena, the
+ * The reported production freeze: the user approves in the wallet, the
  * transaction COMMITS on-chain, but the wallet never calls back - so the
  * app sits on "Confirming…" with the state already changed until the
  * user gives up and refreshes. CreateEvent already had a dedicated chain
@@ -258,7 +258,7 @@ function isUnknownTxOutcome(err: unknown): boolean {
 /**
  * After a committed CreateEvent transaction, find the new event's ID.
  * The wallet flow does not return CreateEvent's return value, so the
- * realm is read back and the new event identified by a POSITIVE match
+ * contract is read back and the new event identified by a POSITIVE match
  * (same organizer, name, event time, capacity and deposit - the exact
  * parameters that were just submitted). Only an event that positively
  * matches is accepted, so a missing pre-submission snapshot can never
@@ -321,7 +321,7 @@ async function discoverCreatedEventId(
  * The post-commit outcome of a CreateEvent transaction.
  *
  * - "ready": the transaction committed AND the new event's ID was read
- *   back from the realm; the success screen can show the check-in QR.
+ *   back from the contract; the success screen can show the check-in QR.
  * - "created-unlisted": the transaction committed (it is on-chain - do
  *   not resubmit!), but the event could not be listed within the bounded
  *   discovery budget (degraded RPC). The UI keeps the confirmed result
@@ -333,7 +333,7 @@ export type CreateEventResult =
 
 /**
  * txHash "" marks a recovery: the event was proven to exist by reading
- * the realm (the chain watchdog or a post-error pass), but the wallet
+ * the contract (the chain watchdog or a post-error pass), but the wallet
  * never reported a hash to display. The success screen shows the QR and
  * simply omits the transaction line in that case.
  */
@@ -357,7 +357,7 @@ async function myReservationOn(
   return fetchReservationLive(eventId, wallet);
 }
 
-/** The event's lifecycle status byte, as the realm reports it. */
+/** The event's lifecycle status byte, as the contract reports it. */
 async function eventStatus(eventId: number): Promise<number | undefined> {
   const { fetchEventLive } = await import("@/lib/stellar/views");
   const ev = await fetchEventLive(eventId);
@@ -370,7 +370,7 @@ async function eventStatus(eventId: number): Promise<number | undefined> {
 /* decides when the wallet stays silent (see withChainRescue).         */
 /* ------------------------------------------------------------------ */
 
-/** Reserve a spot: attach exactly the deposit the realm reports. */
+/** Reserve a spot: attach exactly the deposit the contract reports. */
 export function useReserve() {
   const invalidate = useInvalidate();
   const { wallet } = useApp();
@@ -532,7 +532,7 @@ export function useRotateSecret() {
       const { buildCheckInPayload } = await import("@/lib/stellar/qr");
       if (!wallet.address) throw new Error("No connected wallet to sign the rotation.");
       const organizer = wallet.address;
-      /* Rescue predicate: the realm's QR payload becomes exactly the
+      /* Rescue predicate: the contract's QR payload becomes exactly the
          payload built from the new secret (rotation committed). Armed
          only while the old payload differs. */
       const qrIs = async () => {
@@ -560,6 +560,32 @@ export function useCancelEvent() {
       return withChainRescue(() => liveTx(() => txCancelEvent(organizer, eventId)), {
         before: async () => (await eventStatus(eventId)) === EventStatus.Cancelled,
         probe: async () => (await eventStatus(eventId)) === EventStatus.Cancelled,
+      });
+    },
+    onSuccess: invalidate,
+  });
+}
+
+/** The organizer's ONE-TIME event update: descriptive fields plus all four
+ *  schedule timestamps, one operation, enforced by the contract (the
+ *  allowance flips `edit_used` on-chain and can never be used twice). */
+export function useUpdateEvent() {
+  const invalidate = useInvalidate();
+  const { wallet } = useApp();
+  return useMutation({
+    mutationFn: async (input: import("@/lib/stellar/tx").UpdateEventArgs) => {
+      const { txUpdateEvent } = await import("@/lib/stellar/tx");
+      if (!wallet.address) throw new Error("No connected wallet to sign the update.");
+      const organizer = wallet.address;
+      /* Rescue predicate: the event's edit_used flag flips false -> true;
+         only the committed update_event transaction can do that. */
+      const editsUsed = async () => {
+        const m = await import("@/lib/stellar/views");
+        return (await m.fetchEventLive(input.eventId))?.editsUsed;
+      };
+      return withChainRescue(() => liveTx(() => txUpdateEvent(organizer, input)), {
+        before: async () => (await editsUsed()) === true,
+        probe: async () => (await editsUsed().catch(() => undefined)) === true,
       });
     },
     onSuccess: invalidate,
@@ -611,7 +637,7 @@ export function useCreateEvent() {
          *proven* creation into a reported failure. Because a mobile
          wallet can approve, broadcast and then never call back (the
          owner-reported freeze: the event existed on-chain while the UI
-         sat on "Creating on-chain…" forever), the realm itself is also
+         sat on "Creating on-chain…" forever), the contract itself is also
          asked - first evidence wins:
 
            wallet path    commit evidence / RPC confirmation -> discovery
@@ -622,7 +648,7 @@ export function useCreateEvent() {
          Both recoveries (watchdog + post-error pass) REQUIRE the
          pre-submit snapshot: without it a fresh event cannot be told
          apart from an older identical one (duplicate events are real on
-         the realm), so the honest UNKNOWN error wins over a potentially
+         the contract), so the honest UNKNOWN error wins over a potentially
          wrong QR. Read-only by construction - nothing is ever signed,
          resubmitted or double-created here. */
       return await new Promise<CreateEventResult>((resolve, reject) => {
@@ -715,7 +741,7 @@ export function useCreateEvent() {
 
 /**
  * Read-only retry for a "created-unlisted" event: re-runs the same
- * positive-match discovery pass against the realm. It NEVER signs or
+ * positive-match discovery pass against the contract. It NEVER signs or
  * broadcasts anything - the creation transaction already committed, and
  * repeating it would create a duplicate event. Resolves with the event
  * ID once the chain lists it; throws an honest still-not-listed error

@@ -97,6 +97,7 @@ const EVENT_VIEW_KEYS = [
   "status",
   "outcome",
   "locked",
+  "edit_used",
 ] as const;
 
 /** The contract's ReservationView fields, in declaration order. */
@@ -163,6 +164,7 @@ export function parseEvent(native: unknown): EventInfo {
     status: num(f[18], "status") as EventInfo["status"],
     outcome: num(f[19], "outcome") as EventInfo["outcome"],
     locked: bool(f[20]),
+    editsUsed: bool(f[21]),
   };
 }
 
@@ -386,6 +388,25 @@ async function fetchOrganizerIdsOrHolderIds(wallet: string): Promise<number[]> {
   ]);
   return (Array.isArray(native) ? native : []).map((v) =>
     num(v, "holder event id"),
+  );
+}
+
+/**
+ * The event ids of every spot this wallet gave away through an accepted
+ * transfer (events_transferred view). These are HISTORY - never active
+ * reservations of this wallet - so My Spots renders them separately from
+ * the active list and the QR validator can tell "no reservation" and
+ * "transferred away" apart.
+ */
+export async function fetchTransferredEventIdsLive(
+  wallet: string,
+): Promise<number[]> {
+  const addr = safeAddr(wallet);
+  const native = await readContractBounded("events_transferred", [
+    scAddress(addr),
+  ]);
+  return (Array.isArray(native) ? native : []).map((v) =>
+    num(v, "transferred event id"),
   );
 }
 

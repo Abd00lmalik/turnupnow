@@ -69,6 +69,7 @@ const event: EventInfo = {
   status: EventStatus.Open,
   outcome: 0,
   locked: true,
+  editsUsed: false,
 };
 
 vi.mock("@/hooks/useEvents", () => ({
@@ -147,7 +148,7 @@ describe("EventDetailPage reserve modal", () => {
     );
   });
 
-  it("closes the modal and surfaces the realm message when execution fails", async () => {
+  it("closes the modal and surfaces the contract message when execution fails", async () => {
     render(ui());
 
     await openReserveModal();

@@ -275,7 +275,7 @@ export function HomePage() {
             )}
           </>
         ) : (
-          /* Nothing on the realm at all (or only an unreadable set): the
+          /* Nothing on-chain at all (or only an unreadable set): the
              labeled samples show what hosting looks like - real content
              in any priority category replaces them. */
           <div className="mt-3 space-y-4">
@@ -284,7 +284,7 @@ export function HomePage() {
               description={
                 events.isError
                   ? "The chain could not be reached. The app keeps retrying in the background."
-                  : "Nothing has been hosted on the realm yet. Be the first - or browse the samples below to see how a TurnUp event looks."
+                  : "Nothing has been hosted on-chain yet. Be the first - or browse the samples below to see how a TurnUp event looks."
               }
               action={
                 <Button size="sm" onClick={() => navigate("/app/create")}>

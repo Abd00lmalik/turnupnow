@@ -19,6 +19,7 @@ import {
   useOfferTransfer,
   useReserve,
   useRevokeTransferOffer,
+  useSettleEvent,
   describeTxError,
   looksLikeAddress,
 } from "@/hooks/useMutations";
@@ -63,6 +64,7 @@ export function EventDetailPage() {
   const acceptTransfer = useAcceptTransfer();
   const offerTransfer = useOfferTransfer();
   const revokeOffer = useRevokeTransferOffer();
+  const settle = useSettleEvent();
 
   const myReservation = useMemo(
     () => pairs?.find((p) => p.event.id === id)?.reservation,
@@ -146,6 +148,14 @@ export function EventDetailPage() {
   const canReserve =
     event.status === EventStatus.Open && !isFull && !cutoffPassed && !myReservation;
   const checkInLive = event.status === EventStatus.CheckInActive;
+  /* Opportunistic settlement (permissionless on-chain): once the event
+     has ended anyone holding the page may submit the settle transaction -
+     the organizer never needs to remember, and no guest funds wait on
+     them. The card shows for every connected wallet, organizer or not. */
+  const settleEligible =
+    nowSec >= event.endTime &&
+    (event.status === EventStatus.Open ||
+      event.status === EventStatus.CheckInActive);
 
   return (
     <div className="mx-auto max-w-2xl space-y-5">
@@ -449,6 +459,44 @@ export function EventDetailPage() {
         )}
       </Card>
 
+      {/* ---- ended but unsettled: permissionless settlement ---- */}
+      {settleEligible && (
+        <Card className="space-y-3 border-warning/50 p-5">
+          <h2 className="font-display text-base font-bold text-ink">
+            This event has ended
+          </h2>
+          <p className="text-[13px] leading-relaxed text-ink-muted">
+            Settlement distributes the deposits and the bond according to the
+            on-chain outcome rules (organizer no-show refunds everyone and
+            splits the bond among holders; no-shows pay their policy). It is
+            permissionless - any wallet may submit it, not just the
+            organizer's.
+          </p>
+          {wallet.address ? (
+            <Button
+              loading={settle.isPending}
+              onClick={() =>
+                settle.mutate(id, {
+                  onSuccess: () =>
+                    toast({
+                      tone: "success",
+                      title: "Event settled",
+                      description: "All payouts completed on-chain.",
+                    }),
+                  onError: notifyError,
+                })
+              }
+            >
+              Settle this event now
+            </Button>
+          ) : (
+            <p className="text-[13px] font-semibold text-ink">
+              Connect a wallet to submit the settlement transaction.
+            </p>
+          )}
+        </Card>
+      )}
+
       {/* ---- organizer shortcut ---- */}
       {isOrganizer &&
         (event.status === EventStatus.Open || event.status === EventStatus.CheckInActive) && (
@@ -559,13 +607,13 @@ export function EventDetailPage() {
       >
         <Input
           label="Receiver address"
-          placeholder="g1…"
+          placeholder="G…"
           value={transferTo}
           onChange={(e) => setTransferTo(e.target.value)}
           hint="A pending offer can be revoked anytime before it is accepted."
           error={
             transferTo.trim() && !looksLikeAddress(transferTo.trim())
-              ? "Enter a valid g1… address (40 characters)"
+              ? "Enter a valid Stellar address (starts with G, 56 characters)"
               : undefined
           }
         />

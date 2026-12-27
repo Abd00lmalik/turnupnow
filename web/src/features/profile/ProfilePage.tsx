@@ -170,7 +170,7 @@ export function ProfilePage() {
           <h2 className="font-display text-base font-bold text-ink">TurnUp</h2>
           <p className="mt-1 text-[13px] leading-relaxed text-ink-muted">
             Event reservations with refundable GNOT deposits on Gno.land.
-            Deposits are held by the realm contract and released at check-in;
+            Deposits are held by the TurnUp contract on Stellar and released at check-in;
             the app never touches your funds.
           </p>
         </div>

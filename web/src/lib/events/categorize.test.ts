@@ -36,6 +36,7 @@ function ev(overrides: Partial<EventInfo>): EventInfo {
     status: EventStatus.Open,
     outcome: EventOutcome.None,
     locked: true,
+    editsUsed: false,
     ...overrides,
   };
 }

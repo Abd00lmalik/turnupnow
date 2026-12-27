@@ -4,7 +4,7 @@ import { QRDisplay } from "@/components/app/QRDisplay";
 import { ToastProvider } from "@/components/ui/Toast";
 
 /**
- * The organizer QR: renders the realm-issued payload locally and lets
+ * The organizer QR: renders the contract-issued payload locally and lets
  * the organizer save it as a PNG, share the code, or copy it - all
  * offline, no scanner or camera involved.
  */

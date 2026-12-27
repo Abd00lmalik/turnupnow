@@ -37,6 +37,20 @@
 //!   `turnup://checkin/<eventID>/<secret>`, and `check_in` verifies the
 //!   scanned secret on-chain - exactly the QR model of the Gno.land
 //!   predecessor (guests scan the event QR at the venue).
+//! - **Transfer accounting**: an accepted transfer moves the reservation to
+//!   the receiver irrevocably - the previous holder's reservation record and
+//!   holder-index entry are removed (their spot list can never show the
+//!   transferred spot as active, and they are free to reserve again), the
+//!   transfer is recorded in the previous holder's transfer log
+//!   (`events_transferred`, a separate history - never an active spot), and
+//!   the receiver's index entry is deduplicated. Exactly one wallet owns a
+//!   reservation at any time.
+//! - **One-time event editing**: the organizer may use `update_event` ONCE
+//!   while the event is still open (before check-in begins) to adjust the
+//!   name, description, location, online details and all four schedule
+//!   timestamps in one operation; financial fields (deposit, capacity,
+//!   policy, bond, asset) are immutable forever. The consumed allowance is
+//!   enforced on-chain (`edit_used`), not in the frontend.
 //!
 //! ## Design notes
 //!
@@ -95,6 +109,7 @@ const HOLDERS: Symbol = symbol_short!("HOLDERS"); // (HOLDERS, id) -> Vec<Addres
 const ATTENDEES: Symbol = symbol_short!("ATTENDEES"); // (ATTENDEES, id) -> Vec<Address>
 const ORG_INDEX: Symbol = symbol_short!("ORGIDX"); // (ORGIDX, addr) -> Vec<u32>
 const HOLDER_INDEX: Symbol = symbol_short!("HOLDIDX"); // (HOLDIDX, addr) -> Vec<u32>
+const TRANSFERRED: Symbol = symbol_short!("TXFER"); // (TXFER, addr) -> Vec<u32>
 const EVENT_COUNT: Symbol = symbol_short!("EVCOUNT"); // instance u32
 
 // TTL maintenance: keep persistent entries alive ~10 months at 5s per ledger.
@@ -134,6 +149,9 @@ pub struct Event {
     pub status: u32,
     pub outcome: u32,
     pub locked: bool,
+    /// The organizer's ONE-TIME edit allowance: false until `update_event`
+    /// succeeds once, true forever after. Enforced on-chain.
+    pub edit_used: bool,
     // Accounting.
     pub reserved_count: u32,
     pub checkedin_count: u32,
@@ -177,6 +195,8 @@ pub struct EventView {
     pub status: u32,
     pub outcome: u32,
     pub locked: bool,
+    /// Whether the organizer's one-time edit allowance is consumed.
+    pub edit_used: bool,
 }
 
 /// Display-safe snapshot of one wallet's reservation (zero-sentinel when the
@@ -241,6 +261,9 @@ pub enum Error {
     NotOrganizerOrTerminal = 35,
     // Check-in secret.
     CheckinSecretInvalid = 36,
+    // One-time event editing.
+    EditAlreadyUsed = 37,
+    EditRequiresOpen = 38,
 }
 
 // ---------------------------------------------------------------------------
@@ -371,6 +394,7 @@ impl TurnUp {
             status: STATUS_OPEN,
             outcome: OUTCOME_NONE,
             locked: false,
+            edit_used: false,
             reserved_count: 0,
             checkedin_count: 0,
         };
@@ -400,9 +424,27 @@ impl TurnUp {
         Ok(id)
     }
 
-    /// Edit purely descriptive details. Allowed any time before the event is
-    /// settled or cancelled; financial fields are immutable by construction.
-    pub fn update_details(
+    /// Use the organizer's ONE-TIME edit allowance: adjust any of the
+    /// descriptive fields and the four schedule timestamps in a single
+    /// update operation. Financial fields (deposit asset/amount, capacity,
+    /// policy, beneficiary, bond) are immutable by construction and can
+    /// never change.
+    ///
+    /// Enforced on-chain (never just in the frontend):
+    ///   - only the organizer may edit, and only ONCE (`edit_used`);
+    ///   - only while the event is still `STATUS_OPEN` - before check-in
+    ///     begins. Editing is impossible once check-in is active and after
+    ///     a cancel or settle;
+    ///   - the new schedule must satisfy the same rules as creation:
+    ///     `now < reservation_cutoff <= checkin_open < end_time` and
+    ///     `0 < event_time <= end_time` (existing reservations stay
+    ///     valid; existing financial commitments cannot be invalidated by
+    ///     construction).
+    ///
+    /// A `(TURNUP, id, UPDATED)` contract event is published so the
+    /// frontend refreshes and shows the new schedule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_event(
         env: Env,
         organizer: Address,
         event_id: u32,
@@ -411,15 +453,25 @@ impl TurnUp {
         location: String,
         online_details: String,
         event_time: u64,
+        reservation_cutoff: u64,
+        checkin_open: u64,
+        end_time: u64,
     ) -> Result<(), Error> {
         organizer.require_auth();
 
+        let now = env.ledger().timestamp();
         let mut ev = get_event(&env, event_id)?;
         if ev.organizer != organizer {
             return Err(Error::OnlyOrganizer);
         }
+        if ev.status == STATUS_CHECKIN_ACTIVE {
+            return Err(Error::EditRequiresOpen);
+        }
         if ev.status == STATUS_CANCELLED || ev.status == STATUS_SETTLED {
             return Err(Error::NotOrganizerOrTerminal);
+        }
+        if ev.edit_used {
+            return Err(Error::EditAlreadyUsed);
         }
         if name.is_empty() {
             return Err(Error::NameRequired);
@@ -427,8 +479,20 @@ impl TurnUp {
         if location.is_empty() && online_details.is_empty() {
             return Err(Error::VenueOrOnlineRequired);
         }
-        if event_time == 0 || event_time > ev.end_time {
+        if event_time == 0 || event_time > end_time {
             return Err(Error::EventTimeInvalid);
+        }
+        if checkin_open == 0 || end_time <= checkin_open {
+            return Err(Error::CheckinWindowInvalid);
+        }
+        if reservation_cutoff <= now {
+            return Err(Error::CutoffMustBeFuture);
+        }
+        if reservation_cutoff > checkin_open {
+            return Err(Error::CutoffAfterCheckinOpen);
+        }
+        if end_time <= now {
+            return Err(Error::EndTimeMustBeFuture);
         }
 
         ev.name = name;
@@ -436,6 +500,10 @@ impl TurnUp {
         ev.location = location;
         ev.online_details = online_details;
         ev.event_time = event_time;
+        ev.reservation_cutoff = reservation_cutoff;
+        ev.checkin_open = checkin_open;
+        ev.end_time = end_time;
+        ev.edit_used = true;
         put_event(&env, &ev);
 
         env.events()
@@ -559,6 +627,14 @@ impl TurnUp {
     /// pending offer. Ownership moves with the existing deposit liability; no
     /// additional deposit is paid. If two holders simultaneously offered to
     /// the same wallet, acceptance is rejected as ambiguous.
+    ///
+    /// Ownership bookkeeping is authoritative on-chain so "My Spots" can
+    /// never show a transferred spot as active for the previous holder:
+    /// the reservation record is DELETED from the previous holder's key
+    /// (they become free to reserve again), the event is REMOVED from the
+    /// previous holder's holder index and appended to their transfer log
+    /// (`events_transferred` - a history, never an active spot), and the
+    /// receiver's index entry is created idempotently.
     pub fn accept_transfer(env: Env, receiver: Address, event_id: u32) -> Result<(), Error> {
         receiver.require_auth();
 
@@ -611,6 +687,12 @@ impl TurnUp {
             }
         }
         put_holders(&env, event_id, &hs);
+
+        // Index bookkeeping: the previous holder loses the event from their
+        // active/historical spot list and gains it in their transfer log;
+        // the receiver gains it (idempotently - never a duplicate entry).
+        remove_from_index(&env, &HOLDER_INDEX, &holder, event_id);
+        push_index(&env, &TRANSFERRED, &holder, event_id);
         push_index(&env, &HOLDER_INDEX, &receiver, event_id);
 
         env.events()
@@ -942,6 +1024,17 @@ impl TurnUp {
             .unwrap_or(Vec::new(&env))
     }
 
+    /// Event ids where the wallet gave a spot away through an accepted
+    /// transfer (the guest dashboard's transferred history). These events
+    /// are NEVER active reservations of this wallet - the current owner
+    /// sees them instead (see `accept_transfer`).
+    pub fn events_transferred(env: Env, wallet: Address) -> Vec<u32> {
+        env.storage()
+            .persistent()
+            .get(&(TRANSFERRED, wallet))
+            .unwrap_or(Vec::new(&env))
+    }
+
     /// The holder (if any) whose active reservation is currently offered to
     /// `receiver` — how a receiver discovers an incoming transfer. If two
     /// holders offered simultaneously this returns the earliest; `accept_transfer`
@@ -1086,11 +1179,58 @@ fn push_index(env: &Env, index: &Symbol, wallet: &Address, event_id: u32) {
         .persistent()
         .get(&key)
         .unwrap_or(Vec::new(env));
-    list.push_back(event_id);
-    env.storage().persistent().set(&key, &list);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    /* Idempotent append: an id is never listed twice (a transferred-away
+       spot that is re-reserved, or a receiver that already holds the
+       event, must not duplicate the index entry - duplicates would make
+       "My Spots" render one reservation as two). */
+    let mut present = false;
+    for id in list.iter() {
+        if id == event_id {
+            present = true;
+            break;
+        }
+    }
+    if !present {
+        list.push_back(event_id);
+        env.storage().persistent().set(&key, &list);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+}
+
+/// Remove `event_id` from one wallet's index list (all occurrences,
+/// defensively). No-op when the id is absent; the key is removed entirely
+/// when the list becomes empty so storage does not linger.
+fn remove_from_index(env: &Env, index: &Symbol, wallet: &Address, event_id: u32) {
+    let key = (index.clone(), wallet.clone());
+    let mut list: Vec<u32> = match env.storage().persistent().get(&key) {
+        Some(v) => v,
+        None => return,
+    };
+    let mut changed = false;
+    let mut i = 0;
+    while i < list.len() {
+        if let Some(id) = list.get(i) {
+            if id == event_id {
+                list.remove(i);
+                changed = true;
+                /* Re-examine the same position: removal shifts the rest. */
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if changed {
+        if list.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &list);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+    }
 }
 
 fn bump_instance_ttl(env: &Env) {
@@ -1198,5 +1338,6 @@ fn to_view(ev: &Event) -> EventView {
         status: ev.status,
         outcome: ev.outcome,
         locked: ev.locked,
+        edit_used: ev.edit_used,
     }
 }

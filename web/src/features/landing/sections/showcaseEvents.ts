@@ -69,6 +69,7 @@ export function showcaseEvents(): EventInfo[] {
       status: EventStatus.Open,
       outcome: EventOutcome.None,
       locked: reservedCount > 0,
+      editsUsed: false,
     };
   };
 

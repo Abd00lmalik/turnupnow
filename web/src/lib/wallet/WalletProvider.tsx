@@ -203,7 +203,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (wallet.status !== "connected") return;
 
     /* Immediate account re-read used by both events (see pollRef body:
-       it follows the real account and enforces the Onyx chain). */
+       it follows the real account and enforces the connected chain). */
     const triggerAccountRead = () => {
       void pollRef.current?.();
     };
@@ -226,7 +226,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       });
       offNet = freighterOnNetworkChanged(() => {
         /* The poll body asserts the chain and disconnects with the
-           mismatch message when the new network is not Onyx. */
+           mismatch message when the connected network is not the expected chain. */
         triggerAccountRead();
       });
     })();

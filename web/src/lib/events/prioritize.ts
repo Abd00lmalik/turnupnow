@@ -13,7 +13,7 @@ import type { EventInfo } from "@/lib/types";
  *   3. then ended events,
  *
  * and within each status the MOST RECENT events first (creation order:
- * sequential, never-reused event IDs - the realm exposes no creation
+ * sequential, never-reused event IDs - the contract exposes no creation
  * timestamp in its public views).
  *
  * Old ended events therefore never sit ahead of available open events,
@@ -68,7 +68,7 @@ export function priorityCategory(
 
 /**
  * Order one category's events most-recent-first (creation order: the
- * realm assigns sequential IDs and never reuses them, so the highest ID
+ * contract assigns sequential IDs and never reuses them, so the highest ID
  * is the newest event). Availability (full / closed) is display info on
  * the card, never a sort criterion - the specification is strictly
  * "most recently created" within each status.

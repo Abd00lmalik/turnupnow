@@ -10,16 +10,16 @@ import { EVENT_PAGE_SIZE } from "@/lib/events/prioritize";
 import type { EventInfo, MyReservationInfo } from "@/lib/types";
 
 /**
- * Data hooks. Live reads go straight to the realm on Onyx via the RPC
- * read layer (`@/lib/stellar/views`); nothing is simulated or cached from
- * any local dataset. The preview dataset is a separate, explicitly
- * opt-in experience (`@/lib/preview`) and is NEVER served by these
- * hooks unless the user turned Preview mode on - a failed RPC read
- * surfaces an error, never sample data.
+ * Data hooks. Live reads go straight to the TurnUp Soroban contract on
+ * Stellar via the RPC read layer (`@/lib/stellar/views`); nothing is
+ * simulated or cached from any local dataset. The preview dataset is a
+ * separate, explicitly opt-in experience (`@/lib/preview`) and is NEVER
+ * served by these hooks unless the user turned Preview mode on - a
+ * failed RPC read surfaces an error, never sample data.
  */
 
 /**
- * Single shared, lazily-started import of the realm read layer (one
+ * Single shared, lazily-started import of the contract read layer (one
  * module instance for every hook; the import starts on first use and
  * the in-flight promise is reused).
  */
@@ -59,7 +59,7 @@ export function usePrimeEventCache(events: EventInfo[] | undefined) {
  */
 export const LIVE_REFETCH_INTERVAL_MS = 20_000;
 
-/** LIVE discovery: every event on the realm (never preview data). */
+/** LIVE discovery: every event on-chain (never preview data). */
 export function useEvents() {
   const query = useQuery<EventInfo[]>({
     queryKey: ["events"],
@@ -139,6 +139,26 @@ export function useMyReservations() {
   });
 }
 
+/**
+ * Event ids of spots this wallet gave away through ACCEPTED transfers
+ * (the contract's events_transferred view). These are history only - the
+ * current owner holds the reservation - so My Spots renders them in a
+ * separate transferred section, never as active spots.
+ */
+export function useTransferredEventIds() {
+  const { wallet } = useApp();
+  return useQuery<number[]>({
+    queryKey: ["transferred-events", wallet.address],
+    queryFn: async () => {
+      if (!wallet.address) return [];
+      return (await views()).fetchTransferredEventIdsLive(wallet.address);
+    },
+    enabled: Boolean(wallet.address),
+    staleTime: 15_000,
+    refetchInterval: LIVE_REFETCH_INTERVAL_MS,
+  });
+}
+
 /** Reservation + event pairs for list views. */
 export function useMySpots() {
   const reservations = useMyReservations();
@@ -168,8 +188,8 @@ export function useMySpots() {
 }
 
 /**
- * The event's shared check-in QR payload, as issued by the realm's
- * public GetEventQR view.
+ * The event's shared check-in QR payload, as issued by the contract's
+ * public get_event_qr view.
  */
 export function useEventQR(eventId: number, enabled = true) {
   return useQuery<string>({
@@ -213,7 +233,7 @@ export const EVENT_WINDOW_STEP = 24;
 export interface DiscoveryWindow {
   /** The newest loaded events, newest first (creation order). */
   events: EventInfo[];
-  /** Total events on the realm (from the AllEventIDs discovery view). */
+  /** Total events on-chain (from the contract's event_count view). */
   totalKnown: number | null;
   /** True when the loaded window covers the whole history. */
   complete: boolean;
@@ -317,7 +337,7 @@ function usePreviewDiscoveryWindow(): DiscoveryWindow {
 
 /**
  * Preview-aware windowed discovery for Home and Explore: the newest
- * slice of the realm's events with on-demand window growth (efficient
+ * slice of the chain's events with on-demand window growth (efficient
  * pagination - the entire history is never fetched up front), or the
  * labeled sample dataset when Preview mode is on.
  */

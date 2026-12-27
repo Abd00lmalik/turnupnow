@@ -49,6 +49,9 @@ export interface EventInfo {
   status: EventStatusValue;
   outcome: EventOutcomeValue;
   locked: boolean;
+  /** The organizer's one-time edit allowance: false until update_event
+   *  succeeds once on-chain, true forever after. */
+  editsUsed: boolean;
 }
 
 export interface MyReservationInfo {

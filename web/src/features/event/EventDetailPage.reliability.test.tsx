@@ -25,8 +25,11 @@ vi.mock("@/hooks/useMutations", () => ({
   useAcceptTransfer: () => ({ isPending: false, mutate: vi.fn() }),
   useOfferTransfer: () => ({ isPending: false, mutate: vi.fn() }),
   useRevokeTransferOffer: () => ({ isPending: false, mutate: vi.fn() }),
+  useSettleEvent: () => ({ isPending: false, mutate: settleMutate }),
   looksLikeAddress: (a: string) => /^G[A-Z2-7]{55}$/.test(a),
 }));
+
+const { settleMutate } = vi.hoisted(() => ({ settleMutate: vi.fn() }));
 
 const NOW = Math.floor(Date.now() / 1000);
 const event = (over: Partial<EventInfo>): EventInfo => ({
@@ -52,6 +55,7 @@ const event = (over: Partial<EventInfo>): EventInfo => ({
   status: EventStatus.Open,
   outcome: EventOutcome.None,
   locked: true,
+  editsUsed: false,
   ...over,
 });
 
@@ -86,6 +90,7 @@ function ui(path: string) {
 }
 
 beforeEach(() => {
+  settleMutate.mockClear();
   spots = [];
   eventQuery = {
     data: event({}),
@@ -152,6 +157,40 @@ describe("EventDetailPage reliability", () => {
 
     expect(screen.getByText(/awaiting settlement/i)).toBeInTheDocument();
     expect(screen.queryByText(/^settled/i)).not.toBeInTheDocument();
+  });
+
+  it("offers permissionless settlement to ANY connected wallet once the event has ended", () => {
+    /* an ended-but-unsettled event the viewer did not organize and has no
+       reservation on: settlement is still offered (permissionless) */
+    eventQuery.data = event({
+      status: EventStatus.CheckInActive,
+      endTime: NOW - 3_600,
+      reservationCutoff: NOW - 86_400,
+    });
+    render(ui("/app/events/12"));
+
+    expect(
+      screen.getByRole("button", { name: /settle this event now/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/permissionless/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /settle this event now/i }));
+    expect(settleMutate).toHaveBeenCalledWith(12, expect.objectContaining({
+      onSuccess: expect.any(Function),
+      onError: expect.any(Function),
+    }));
+  });
+
+  it("offers no settlement while the event is still running", () => {
+    eventQuery.data = event({}); /* live event, ends in the future */
+    render(ui("/app/events/12"));
+
+    expect(
+      screen.queryByRole("button", { name: /settle this event now/i }),
+    ).not.toBeInTheDocument();
+    expect(settleMutate).not.toHaveBeenCalled();
   });
 
   it("shows the settlement outcome for a settled event", () => {

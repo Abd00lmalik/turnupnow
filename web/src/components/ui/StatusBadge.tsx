@@ -8,7 +8,7 @@ import { cn } from "@/lib/cn";
 
 /*
  * StatusBadge renders domain states exactly as the contract records them.
- * Labels are presentation-only; the numeric values come from the realm.
+ * Labels are presentation-only; the numeric values come from the contract.
  */
 
 export function EventStatusBadge({

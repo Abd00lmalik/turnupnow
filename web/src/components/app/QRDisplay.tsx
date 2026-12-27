@@ -6,11 +6,11 @@ import { useToast } from "@/components/ui/Toast";
 import { cn } from "@/lib/cn";
 
 /**
- * QRDisplay - renders the realm-issued event QR payload locally (the
+ * QRDisplay - renders the contract-issued event QR payload locally (the
  * `qrcode` package generates it in-browser; nothing leaves the device).
  * The raw payload is shown for manual entry as a fallback. The organizer
  * can save the QR as a PNG, share the payload, or copy the raw code -
- * all offline; the payload itself is the realm's check-in authorization.
+ * all offline; the contract independently verifies eligibility on-chain.
  */
 export function QRDisplay({
   payload,

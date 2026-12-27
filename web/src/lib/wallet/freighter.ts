@@ -1,6 +1,6 @@
 /**
  * Freighter wallet adapter - the Stellar replacement for the original
- * Adena adapter, wrapping the official `@stellar/freighter-api` client
+ * Freighter adapter, wrapping the official `@stellar/freighter-api` client
  * with the SAME adapter contract the app was built against
  * (installed / connect / pollAccount / change events / sign+submit).
  *
@@ -215,7 +215,7 @@ export async function freighterPollAccount(): Promise<FreighterAccountSummary | 
  * Subscribe to account changes while connected. The freighter-api client
  * exposes no push events; the WalletProvider's poll interval is the
  * backstop, so these are no-op unsubscribers by design (the original
- * Adena adapter followed the same contract when events were unavailable).
+ * wallet adapter of the Gno.land predecessor followed the same contract when events were unavailable).
  */
 export function freighterOnAccountChanged(_cb: (address: string) => void): () => void {
   return () => {};

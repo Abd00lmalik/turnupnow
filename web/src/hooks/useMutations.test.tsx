@@ -107,6 +107,7 @@ function eventView(id: number): EventInfo {
     status: 1,
     outcome: 0,
     locked: false,
+    editsUsed: false,
   };
 }
 

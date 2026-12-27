@@ -10,7 +10,7 @@ import { EventStatus } from "@/lib/stellar/constants";
 
 /**
  * Organizer QR management (live): the manage page re-exposes the
- * realm-issued check-in QR, and rotating the secret goes through a real
+ * contract-issued check-in QR, and rotating the secret goes through a real
  * transaction (wallet -> committed) whose success invalidates the QR
  * query so the page shows the NEW payload - the old QR is revoked with
  * clear feedback. Non-organizers never reach these controls.
@@ -23,7 +23,7 @@ const appState = { refresh: vi.fn(),
   wallet: { status: "connected" as const, address: ORG } };
 vi.mock("@/lib/wallet/WalletProvider", () => ({ useApp: () => appState }));
 
-/* Adena: submission surface mocked, error classes real. Hoisted because
+/* The wallet tx surface is mocked; error classes are real. Hoisted because
    useMutations imports the wallet module statically, so the mock
    factory runs before the test body - the fns must exist by then. */
 const { submitContractTx } = vi.hoisted(() => ({
@@ -34,7 +34,7 @@ vi.mock("@/lib/stellar/tx", async (importOriginal) => {
   return { ...actual, submitContractTx };
 });
 
-/* Realm read layer mocked at its views; the QR view returns the old
+/* Contract read layer mocked at its views; the QR view returns the old
    secret first and the rotated secret after the invalidation. */
 const fetchEventLive = vi.fn();
 const fetchEventQRLive = vi.fn();
@@ -80,6 +80,7 @@ const event: EventInfo = {
   status: EventStatus.CheckInActive,
   outcome: 0,
   locked: true,
+  editsUsed: false,
 };
 
 function ui() {
@@ -111,7 +112,7 @@ beforeEach(() => {
 });
 
 describe("ManageEventPage organizer QR (live)", () => {
-  it("re-exposes the realm-issued check-in QR with save/share actions", async () => {
+  it("re-exposes the contract-issued check-in QR with save/share actions", async () => {
     render(ui());
 
     expect(await screen.findByText(OLD_PAYLOAD)).toBeInTheDocument();
@@ -146,7 +147,7 @@ describe("ManageEventPage organizer QR (live)", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Rotate secret" }));
 
-    /* the realm entry point received the organizer's new secret */
+    /* the contract entry point received the organizer's new secret */
     await waitFor(() =>
       expect(submitContractTx).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -166,7 +167,7 @@ describe("ManageEventPage organizer QR (live)", () => {
     expect(screen.queryByText(OLD_PAYLOAD)).not.toBeInTheDocument();
   });
 
-  it("surfaces the realm's rejection when rotation is not allowed", async () => {
+  it("surfaces the contract's rejection when rotation is not allowed", async () => {
     const { TxExecutionError } = await import("@/lib/stellar/tx");
     submitContractTx.mockRejectedValue(
       new TxExecutionError(
@@ -210,5 +211,81 @@ describe("ManageEventPage organizer QR (live)", () => {
     } finally {
       appState.wallet.address = ORG;
     }
+  });
+});
+
+describe("ManageEventPage one-time edit (live)", () => {
+  const openEvent: EventInfo = {
+    ...event,
+    status: EventStatus.Open,
+    endTime: NOW + 172_800,
+    reservationCutoff: NOW + 43_200,
+    checkInOpen: NOW + 86_400,
+  };
+
+  it("shows the remaining allowance and opens the pre-filled edit modal", async () => {
+    fetchEventLive.mockReset().mockResolvedValue(openEvent);
+    render(ui());
+
+    expect(await screen.findByText("1 edit remaining")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit event" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(/your only edit/i);
+    /* current values pre-filled */
+    expect(screen.getByLabelText(/event name/i)).toHaveValue(openEvent.name);
+    /* nothing changed yet: the sign button stays disabled */
+    expect(
+      screen.getByRole("button", { name: /sign update/i }),
+    ).toBeDisabled();
+  });
+
+  it("submits update_event once with the changed fields and confirms", async () => {
+    fetchEventLive.mockReset().mockResolvedValue(openEvent);
+    render(ui());
+
+    expect(await screen.findByText("1 edit remaining"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit event" }));
+    await screen.findByRole("dialog");
+
+    fireEvent.change(screen.getByLabelText(/event name/i), {
+      target: { value: "Stellar Builders Meetup v2" },
+    });
+    const signBtn = screen.getByRole("button", { name: /sign update/i });
+    expect(signBtn).toBeEnabled();
+
+    fireEvent.click(signBtn);
+
+    await waitFor(() =>
+      expect(submitContractTx).toHaveBeenCalledWith(
+        expect.objectContaining({ func: "update_event" }),
+      ),
+    );
+    expect(submitContractTx).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText(/new schedule is live on-chain/i),
+    ).toBeInTheDocument();
+  });
+
+  it("an event whose allowance is consumed shows Edit used and no button", async () => {
+    fetchEventLive.mockReset().mockResolvedValue({ ...openEvent, editsUsed: true });
+    render(ui());
+
+    expect(await screen.findByText("Edit used")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Edit event" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/now final/i)).toBeInTheDocument();
+  });
+
+  it("a live (check-in active) event locks editing before the contract is asked", async () => {
+    fetchEventLive.mockReset().mockResolvedValue(event); // CheckInActive
+    render(ui());
+
+    expect(await screen.findByText("Locked")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Edit event" }),
+    ).not.toBeInTheDocument();
+    expect(submitContractTx).not.toHaveBeenCalled();
   });
 });

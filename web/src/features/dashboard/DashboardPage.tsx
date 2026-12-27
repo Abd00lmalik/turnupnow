@@ -158,7 +158,7 @@ export function DashboardPage() {
         <StatCard
           label="Outstanding deposits"
           valueStroops={organizerStats.outstanding}
-          sub="Held by the realm, not by you"
+          sub="Held by the TurnUp contract, not by you"
         />
         <StatCard label="Active bonds" valueStroops={organizerStats.bonds} tone="warning" />
         <StatCard

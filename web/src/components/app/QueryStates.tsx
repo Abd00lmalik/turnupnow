@@ -11,7 +11,7 @@ import { Card } from "@/components/ui/Card";
 
 export function SectionErrorState({
   title = "Could not reach the chain",
-  description = "The Onyx network did not answer in time. Your wallet and the chain are fine - this is a connection problem.",
+  description = "The Stellar network did not answer in time. Your wallet and the chain are fine - this is a connection problem.",
   hint,
   onRetry,
   retryLabel = "Retry",
@@ -95,10 +95,10 @@ export function StaleDataNotice({ onRetry }: { onRetry?: () => void }) {
 export function queryErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   if (/abort|timed?\s*out|timeout/i.test(raw)) {
-    return "The Onyx network did not answer in time. This is usually temporary - retrying normally works.";
+    return "The Stellar network did not answer in time. This is usually temporary - retrying normally works.";
   }
   if (/failed to fetch|network|ERR_/i.test(raw)) {
-    return "The Onyx network could not be reached. Check your connection and retry.";
+    return "The Stellar network could not be reached. Check your connection and retry.";
   }
   return raw || "Unexpected chain read error.";
 }

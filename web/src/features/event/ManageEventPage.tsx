@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { Input } from "@/components/ui/Input";
 import { Badge } from "@/components/ui/Badge";
+import { Textarea } from "@/components/ui/Textarea";
 import { useToast } from "@/components/ui/Toast";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { SkeletonCard } from "@/components/ui/Skeleton";
@@ -19,6 +20,7 @@ import {
   useCancelEvent,
   useRotateSecret,
   useSettleEvent,
+  useUpdateEvent,
   describeTxError,
 } from "@/hooks/useMutations";
 import { useNow } from "@/hooks/useNow";
@@ -27,7 +29,9 @@ import { formatDateTime, formatAmount } from "@/lib/format";
 
 /**
  * Manage event - organizer controls mapped 1:1 to contract entry points:
- * ActivateCheckIn, RotateCheckInSecret, GetEventQR, CancelEvent, Settle.
+ * ActivateCheckIn, RotateCheckInSecret, GetEventQR, CancelEvent, Settle,
+ * and the organizer's ONE-TIME UpdateEvent (descriptive fields + the four
+ * schedule timestamps, allowance enforced on-chain).
  */
 export function ManageEventPage() {
   const { eventId } = useParams();
@@ -42,11 +46,13 @@ export function ManageEventPage() {
   const [cancelOpen, setCancelOpen] = useState(false);
   const [rotateOpen, setRotateOpen] = useState(false);
   const [newSecret, setNewSecret] = useState("");
+  const [editOpen, setEditOpen] = useState(false);
 
   const activate = useActivateCheckIn();
   const rotate = useRotateSecret();
   const cancel = useCancelEvent();
   const settle = useSettleEvent();
+  const update = useUpdateEvent();
 
   /* Transaction outcomes carry precise copy: a pending or silent wallet
      is NOT a failure (the tx may still land) - the toast tone says so. */
@@ -97,6 +103,7 @@ export function ManageEventPage() {
   const ended = nowSec >= event.endTime;
   const inWindow = nowSec >= event.checkInOpen && !ended;
   const qrPayload = qrQuery.data ?? "";
+  const canEdit = open && !event.editsUsed && !update.isPending;
 
   return (
     <div className="mx-auto max-w-2xl space-y-5">
@@ -111,6 +118,51 @@ export function ManageEventPage() {
         </div>
         <EventStatusBadge status={event.status} outcome={event.outcome} className="shrink-0" />
       </div>
+
+      {/* ---- one-time edit allowance + entry point ---- */}
+      <Card className="space-y-3 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-bold text-ink">
+              Edit event
+            </h2>
+            <p className="mt-0.5 text-sm text-ink-muted">
+              Every organizer gets ONE update: name, description, location and
+              all four schedule times in a single operation.
+            </p>
+          </div>
+          {event.editsUsed ? (
+            <Badge tone="neutral">Edit used</Badge>
+          ) : open ? (
+            <Badge tone="accent" dot>
+              1 edit remaining
+            </Badge>
+          ) : (
+            <Badge tone="neutral">Locked</Badge>
+          )}
+        </div>
+        {event.editsUsed ? (
+          <p className="text-[13px] leading-relaxed text-ink-muted">
+            The one-time edit for this event was used. The name, description,
+            location and schedule are now final - exactly as the contract
+            enforces.
+          </p>
+        ) : open ? (
+          <p className="text-[13px] leading-relaxed text-ink-muted">
+            You can adjust these fields once, before check-in begins, even if
+            reservations exist. The deposit, capacity, policy and bond can
+            never change.
+          </p>
+        ) : (
+          <p className="text-[13px] leading-relaxed text-ink-muted">
+            Editing closes once check-in begins (or the event reaches a
+            terminal state).
+          </p>
+        )}
+        {canEdit && (
+          <Button onClick={() => setEditOpen(true)}>Edit event</Button>
+        )}
+      </Card>
 
       {/* ---- stats ---- */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -255,6 +307,16 @@ export function ManageEventPage() {
         )}
       </Card>
 
+      {/* ---- edit modal (one-time allowance) ---- */}
+      {event && (
+        <EditEventModal
+          key={`edit-${event.id}-${event.editsUsed}`}
+          event={event}
+          open={editOpen}
+          onClose={() => setEditOpen(false)}
+        />
+      )}
+
       {/* ---- rotate secret modal ---- */}
       <Modal
         open={rotateOpen}
@@ -358,5 +420,278 @@ export function ManageEventPage() {
         </ul>
       </Modal>
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* One-time Edit Event modal                                            */
+/* ------------------------------------------------------------------ */
+
+/** datetime-local value -> unix seconds (local timezone). */
+function localInputToUnix(value: string): number {
+  if (!value) return 0;
+  const ms = new Date(value).getTime();
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+}
+
+/** unix seconds -> datetime-local value (local timezone). */
+function unixToLocalInput(sec: number): string {
+  const d = new Date(sec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+interface EditFields {
+  name: string;
+  description: string;
+  location: string;
+  onlineDetails: string;
+  eventTime: string;
+  reservationCutoff: string;
+  checkInOpen: string;
+  endTime: string;
+}
+
+function fieldsFromEvent(ev: import("@/lib/types").EventInfo): EditFields {
+  return {
+    name: ev.name,
+    description: ev.description,
+    location: ev.location,
+    onlineDetails: ev.onlineDetails,
+    eventTime: unixToLocalInput(ev.eventTime),
+    reservationCutoff: unixToLocalInput(ev.reservationCutoff),
+    checkInOpen: unixToLocalInput(ev.checkInOpen),
+    endTime: unixToLocalInput(ev.endTime),
+  };
+}
+
+/**
+ * The organizer's ONE-TIME edit: current values prefilled, live
+ * validation (identical rules to creation), a change summary before
+ * signing, and the wallet's own approval as the final confirmation. The
+ * contract enforces the allowance independently; after this succeeds the
+ * button disappears and the badge reads "Edit used".
+ */
+function EditEventModal({
+  event,
+  open,
+  onClose,
+}: {
+  event: import("@/lib/types").EventInfo;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const { toast } = useToast();
+  const update = useUpdateEvent();
+  const [fields, setFields] = useState<EditFields>(() =>
+    fieldsFromEvent(event),
+  );
+
+  const set = (key: keyof EditFields) => (value: string) =>
+    setFields((f) => ({ ...f, [key]: value }));
+
+  /* Client-side pre-validation mirrors the contract exactly (the
+     contract re-validates and reverts on violation). */
+  const nowSec = Date.now() / 1000;
+  const eventTime = localInputToUnix(fields.eventTime);
+  const cutoff = localInputToUnix(fields.reservationCutoff);
+  const checkinOpen = localInputToUnix(fields.checkInOpen);
+  const endTime = localInputToUnix(fields.endTime);
+
+  const errors: Partial<Record<keyof EditFields, string>> = {};
+  if (!fields.name.trim()) errors.name = "The event name is required.";
+  if (!fields.location.trim() && !fields.onlineDetails.trim())
+    errors.location = "A physical location or online details are required.";
+  if (eventTime === 0 || eventTime > endTime)
+    errors.eventTime = "The event time must be positive and not after the end time.";
+  if (checkinOpen === 0 || endTime <= checkinOpen)
+    errors.checkInOpen = "Check-in must open before the event ends.";
+  if (cutoff <= nowSec)
+    errors.reservationCutoff = "The reservation cutoff must be in the future.";
+  if (cutoff > checkinOpen)
+    errors.reservationCutoff = "The cutoff must not be after the check-in opening time.";
+  if (endTime <= nowSec)
+    errors.endTime = "The end time must be in the future.";
+  const valid = Object.keys(errors).length === 0;
+
+  /* What changed (for the pre-sign summary). Datetime inputs have minute
+     precision, so the CURRENT values are baselined through the same
+     round-trip - a merely-prefilled form never counts as a change, and
+     untouched timestamps are submitted EXACTLY as stored on-chain. */
+  const roundtrip = (sec: number) => localInputToUnix(unixToLocalInput(sec));
+  const changes: Array<{ label: string; from: string; to: string }> = [];
+  const prev = fieldsFromEvent(event);
+  const fmt = (sec: number) => formatDateTime(sec);
+  if (fields.name.trim() !== prev.name.trim())
+    changes.push({ label: "Name", from: event.name, to: fields.name.trim() });
+  if (fields.description.trim() !== prev.description.trim())
+    changes.push({ label: "Description", from: event.description, to: fields.description.trim() });
+  if (fields.location.trim() !== prev.location.trim())
+    changes.push({ label: "Location", from: event.location, to: fields.location.trim() });
+  if (fields.onlineDetails.trim() !== prev.onlineDetails.trim())
+    changes.push({ label: "Online details", from: event.onlineDetails, to: fields.onlineDetails.trim() });
+  if (eventTime !== roundtrip(event.eventTime))
+    changes.push({ label: "Event time", from: fmt(event.eventTime), to: fmt(eventTime) });
+  if (cutoff !== roundtrip(event.reservationCutoff))
+    changes.push({ label: "Reservation cutoff", from: fmt(event.reservationCutoff), to: fmt(cutoff) });
+  if (checkinOpen !== roundtrip(event.checkInOpen))
+    changes.push({ label: "Check-in opens", from: fmt(event.checkInOpen), to: fmt(checkinOpen) });
+  if (endTime !== roundtrip(event.endTime))
+    changes.push({ label: "End time", from: fmt(event.endTime), to: fmt(endTime) });
+
+  /* Untouched timestamps submit their original on-chain value (never a
+     minute-truncated accidental change). */
+  const submitEventTime =
+    fields.eventTime === prev.eventTime ? event.eventTime : eventTime;
+  const submitCutoff =
+    fields.reservationCutoff === prev.reservationCutoff
+      ? event.reservationCutoff
+      : cutoff;
+  const submitCheckinOpen =
+    fields.checkInOpen === prev.checkInOpen ? event.checkInOpen : checkinOpen;
+  const submitEndTime =
+    fields.endTime === prev.endTime ? event.endTime : endTime;
+
+  const submit = () => {
+    update.mutate(
+      {
+        eventId: event.id,
+        name: fields.name.trim(),
+        description: fields.description.trim(),
+        location: fields.location.trim(),
+        onlineDetails: fields.onlineDetails.trim(),
+        eventTime: submitEventTime,
+        reservationCutoff: submitCutoff,
+        checkInOpen: submitCheckinOpen,
+        endTime: submitEndTime,
+      },
+      {
+        onSuccess: () => {
+          onClose();
+          toast({
+            tone: "success",
+            title: "Event updated",
+            description:
+              "The new schedule is live on-chain. Your one edit is now used.",
+          });
+        },
+        onError: (e) => {
+          onClose();
+          const { tone, title, description } = describeTxError(e);
+          toast({ tone, title, description });
+        },
+      },
+    );
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Edit event (your one update)"
+      description="One operation, then the event is final. Financial fields never change."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Keep as is
+          </Button>
+          <Button
+            disabled={!valid || changes.length === 0}
+            loading={update.isPending}
+            onClick={submit}
+          >
+            {update.isPending
+              ? "Confirming on-chain…"
+              : "Sign update (uses your one edit)"}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <p className="rounded-lg bg-warning-soft px-3 py-2 text-[13px] leading-relaxed text-warning-strong">
+          This is your only edit. After it confirms, the name, description,
+          location and all four schedule times are locked forever - the
+          contract rejects any further update.
+        </p>
+
+        <Input
+          label="Event name"
+          value={fields.name}
+          onChange={(e) => set("name")(e.target.value)}
+          error={errors.name}
+        />
+        <Textarea
+          label="Description"
+          rows={3}
+          value={fields.description}
+          onChange={(e) => set("description")(e.target.value)}
+        />
+        <Input
+          label="Location"
+          value={fields.location}
+          onChange={(e) => set("location")(e.target.value)}
+          error={errors.location}
+        />
+        <Input
+          label="Online details"
+          value={fields.onlineDetails}
+          onChange={(e) => set("onlineDetails")(e.target.value)}
+          hint="Meeting link or platform (optional for physical events)."
+        />
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Input
+            label="Event time"
+            type="datetime-local"
+            value={fields.eventTime}
+            onChange={(e) => set("eventTime")(e.target.value)}
+            error={errors.eventTime}
+          />
+          <Input
+            label="Reservation cutoff"
+            type="datetime-local"
+            value={fields.reservationCutoff}
+            onChange={(e) => set("reservationCutoff")(e.target.value)}
+            error={errors.reservationCutoff}
+          />
+          <Input
+            label="Check-in opens"
+            type="datetime-local"
+            value={fields.checkInOpen}
+            onChange={(e) => set("checkInOpen")(e.target.value)}
+            error={errors.checkInOpen}
+          />
+          <Input
+            label="Event ends"
+            type="datetime-local"
+            value={fields.endTime}
+            onChange={(e) => set("endTime")(e.target.value)}
+            error={errors.endTime}
+          />
+        </div>
+
+        {changes.length > 0 && (
+          <div className="rounded-xl border border-border bg-cream p-3">
+            <p className="font-display text-[13px] font-bold text-ink">
+              Changes to confirm
+            </p>
+            <ul className="mt-2 space-y-1.5 text-[13px] leading-relaxed text-ink-muted">
+              {changes.map((c) => (
+                <li key={c.label}>
+                  <span className="font-semibold text-ink">{c.label}: </span>
+                  {c.from === "" ? "—" : c.from}
+                  <span className="mx-1.5 font-bold text-accent-strong">→</span>
+                  <span className="font-semibold text-ink">{c.to}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {changes.length === 0 && (
+          <p className="text-[13px] text-ink-muted">
+            No changes yet - adjust a field to enable the update.
+          </p>
+        )}
+      </div>
+    </Modal>
   );
 }

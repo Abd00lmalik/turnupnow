@@ -4,7 +4,7 @@ import type { EventInfo } from "@/lib/types";
 /**
  * Event discovery categories.
  *
- * The classification mirrors the realm's own lifecycle
+ * The classification mirrors the contract's own lifecycle
  * (r/turnup/types.gno) - the frontend never invents states:
  *
  *  - open:      contract Status == Open and the end time not reached.

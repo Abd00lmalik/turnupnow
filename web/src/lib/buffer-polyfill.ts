@@ -6,7 +6,7 @@
  * package is the standard browser implementation; install it as a global
  * before the app boots (and before any lazy import of the gno client).
  *
- * Found during live-mode verification against the deployed Onyx realm:
+ * Found during live-mode verification against the first production deployment:
  * the vitest suite runs in Node (Buffer exists) and passed, while the
  * browser threw - see docs/frontend.md (live-mode verification).
  */

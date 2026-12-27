@@ -96,6 +96,7 @@ async function eventViewFromCall(id: number): Promise<EventInfo> {
     status: 0,
     outcome: 0,
     locked: false,
+    editsUsed: false,
   };
 }
 

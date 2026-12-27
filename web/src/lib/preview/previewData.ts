@@ -11,7 +11,7 @@ import { XLM_SAC_ID, USDC_SAC_ID } from "@/lib/stellar/assets";
  * The samples deliberately exercise every discovery category so the
  * design can be previewed without touching the chain. All ids are in
  * the 900 range so a preview event can never be confused with a real
- * event id (the realm's ids start at 1).
+ * event id (the contract's ids start at 1).
  */
 
 const HOUR = 3_600;
@@ -62,6 +62,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.Open,
       outcome: EventOutcome.None,
       locked: true,
+      editsUsed: false,
     },
     {
       ...base,
@@ -83,6 +84,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.Open,
       outcome: EventOutcome.None,
       locked: false,
+      editsUsed: false,
     },
     {
       ...base,
@@ -102,6 +104,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.Open,
       outcome: EventOutcome.None,
       locked: true,
+      editsUsed: false,
     },
     {
       ...base,
@@ -123,6 +126,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.CheckInActive,
       outcome: EventOutcome.None,
       locked: true,
+      editsUsed: false,
     },
     {
       ...base,
@@ -142,6 +146,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.CheckInActive,
       outcome: EventOutcome.None,
       locked: true,
+      editsUsed: false,
     },
     {
       ...base,
@@ -161,6 +166,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.Settled,
       outcome: EventOutcome.Completed,
       locked: true,
+      editsUsed: false,
     },
     {
       ...base,
@@ -184,6 +190,7 @@ export function previewEvents(): EventInfo[] {
       status: EventStatus.Cancelled,
       outcome: EventOutcome.Cancelled,
       locked: true,
+      editsUsed: false,
     },
   ];
 }
