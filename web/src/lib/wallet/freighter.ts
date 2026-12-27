@@ -231,14 +231,13 @@ export function freighterOnNetworkChanged(_cb: (network: string) => void): () =>
 /* ------------------------------------------------------------------ */
 
 /** One contract invocation, exactly as the app builds them (see
- *  lib/stellar/tx.ts): the target function, its ScVal arguments, and the
- *  optional SAC allowance the SAME transaction must grant first (deposit
- *  or bond escrow - approve + call in one signed transaction). */
+ *  lib/stellar/tx.ts): the target function, its ScVal arguments. Escrowed
+ *  funds are pulled by the contract itself via a nested SAC transfer under
+ *  the user's single signature — there is no allowance operation (the
+ *  Soroban RPC simulates one operation per transaction). */
 export interface ContractCall {
   func: string;
   args: () => Promise<import("@stellar/stellar-sdk").xdr.ScVal[]>;
-  /** Optional SAC approve pre-operation: [sac contract, amount stroops]. */
-  allowance?: { sac: string; amount: number };
   /** Human label shown by the wallet on the approval prompt. */
   approvalLabel?: string;
 }

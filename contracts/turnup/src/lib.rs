@@ -376,12 +376,14 @@ impl TurnUp {
         };
 
         // Lock the organizer bond (anti-spam, compensates depositors on
-        // organizer failure). The organizer approves this contract as spender
-        // (SAC `approve`) in the same transaction; the contract pulls with
-        // itself as spender.
+        // organizer failure). Nested transfer: the SAC's require_auth(organizer)
+        // rides the single signature the organizer places on create_event
+        // (unlike approve, transfer carries no root-auth restriction), so the
+        // app submits a single-operation transaction - the Soroban RPC
+        // simulates one operation per transaction - and no allowance state
+        // is ever created. Keeps the original one-approval UX.
         if bond_amount > 0 {
-            token::TokenClient::new(&env, &deposit_asset).transfer_from(
-                &env.current_contract_address(),
+            token::TokenClient::new(&env, &deposit_asset).transfer(
                 &organizer,
                 &env.current_contract_address(),
                 &bond_amount,
@@ -462,11 +464,12 @@ impl TurnUp {
         }
 
         // Pull the deposit into escrow (checked against capacity and
-        // duplicates first: no state mutation before all checks pass). The
-        // guest approves this contract as spender in the same transaction;
-        // the contract pulls with itself as spender.
-        token::TokenClient::new(&env, &ev.deposit_asset.clone()).transfer_from(
-            &env.current_contract_address(),
+        // duplicates first: no state mutation before all checks pass).
+        // Nested transfer: the SAC's require_auth(guest) rides the guest's
+        // single signature on reserve (no root-auth restriction on transfer,
+        // unlike approve), so the app sends one single-op transaction and no
+        // allowance state is created.
+        token::TokenClient::new(&env, &ev.deposit_asset.clone()).transfer(
             &guest,
             &env.current_contract_address(),
             &ev.deposit_amount,

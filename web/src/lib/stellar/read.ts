@@ -54,7 +54,7 @@ export async function readContract<T = unknown>(
   return scValToNative(await readContractRaw(method, args)) as T;
 }
 
-/** Latest ledger sequence (used to pick allowance expirations). */
+/** Latest ledger sequence (read helper). */
 export async function latestLedger(): Promise<number> {
   const res = await server.getLatestLedger();
   return res.sequence;

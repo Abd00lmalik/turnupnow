@@ -4,10 +4,15 @@
 #
 # Drives the REAL deployed contract through the complete product flow
 # (the original Gno.land journey, guest-scanned event QR):
-#   create (bond escrow + check-in secret) -> get_event_qr -> approve
+#   create (bond escrow + check-in secret) -> get_event_qr
 #   -> reserve x2 -> activate check-in -> wrong-secret rejected
 #   -> check-in by secret (instant refund) -> replay rejected
 #   -> rotate secret (stale QR rejected) -> settle (no-show distribution)
+#
+# NOTE (single-operation transactions): the contract pulls escrowed funds
+# (deposit / bond) via a NESTED SAC transfer inside the same invocation, so
+# every wallet action is ONE operation — no standalone `approve` step exists
+# (the Soroban RPC simulates one operation per transaction).
 #
 # Keys are read from environment variables ONLY — never hardcode secrets:
 #   export TURNUP_CONTRACT_ID="C..."
@@ -77,13 +82,12 @@ echo " organizer: $DEPLOYER"
 echo " guest    : $GUEST"
 echo " no-show  : $NOSHOW"
 
-# Allowance live-until ledger: the SAC caps it ~30k ledgers ahead; use +2000.
+# Latest ledger (informational).
 RPC_LEDGER=$(curl -s --max-time 20 https://soroban-testnet.stellar.org \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}' \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['sequence'])" 2>/dev/null || echo 0)
-LIVE_UNTIL=$((RPC_LEDGER + 2000))
-echo " ledger $RPC_LEDGER -> allowances live until $LIVE_UNTIL"
+echo " ledger $RPC_LEDGER"
 
 echo "== 0. funding participants (idempotent) =="
 for a in "$DEPLOYER" "$GUEST" "$NOSHOW"; do
@@ -92,11 +96,8 @@ for a in "$DEPLOYER" "$GUEST" "$NOSHOW"; do
 done
 
 echo "== 1. create_event (bond escrow + check-in secret) =="
-# Approve the contract as spender for the bond first (the frontend batches
-# approve + create into ONE transaction; the CLI does it in two — the
-# on-chain path is identical).
-invoke "$DEPLOYER_SECRET" "$XLM_SAC" approve --from "$DEPLOYER" --spender "$CONTRACT_ID" --amount 20000000 --live-until-ledger "$LIVE_UNTIL" >/dev/null
-ok "organizer bond allowance approved (2 XLM)"
+# Single operation: the contract escrows the bond via a nested SAC transfer
+# covered by the organizer's signature on create_event itself.
 
 NOW=$(date +%s)
 CUTOFF=$((NOW+120)); CHECKIN_OPEN=$((NOW+135)); EVENT_TIME=$((NOW+150)); END=$((NOW+210))
@@ -131,11 +132,9 @@ else
   bad "bond not escrowed ($ORG_BEFORE -> $ORG_AFTER_CREATE)"
 fi
 
-echo "== 2. approve + reserve x2 (one reservation per wallet) =="
+echo "== 2. reserve x2 (one reservation per wallet) =="
 GUEST_BEFORE=$(readjson "$GUEST_SECRET" "$XLM_SAC" balance --id "$GUEST" | tr -dc '0-9')
-invoke "$GUEST_SECRET" "$XLM_SAC" approve --from "$GUEST" --spender "$CONTRACT_ID" --amount 10000000 --live-until-ledger "$LIVE_UNTIL" >/dev/null
 invoke "$GUEST_SECRET" "$CONTRACT_ID" reserve --guest "$GUEST" --event-id "$EVENT_ID" >/dev/null
-invoke "$NOSHOW_SECRET" "$XLM_SAC" approve --from "$NOSHOW" --spender "$CONTRACT_ID" --amount 10000000 --live-until-ledger "$LIVE_UNTIL" >/dev/null
 invoke "$NOSHOW_SECRET" "$CONTRACT_ID" reserve --guest "$NOSHOW" --event-id "$EVENT_ID" >/dev/null
 R1=$(readjson "$GUEST_SECRET" "$CONTRACT_ID" get_reservation --event-id "$EVENT_ID" --wallet "$GUEST" | python3 -c "import json,sys; print(json.load(sys.stdin)['state'])" 2>/dev/null)
 R2=$(readjson "$NOSHOW_SECRET" "$CONTRACT_ID" get_reservation --event-id "$EVENT_ID" --wallet "$NOSHOW" | python3 -c "import json,sys; print(json.load(sys.stdin)['state'])" 2>/dev/null)
@@ -181,8 +180,8 @@ ok "guest checked in by scanning the event QR"
 REPLAY=$(try_invoke "$GUEST_SECRET" "$CONTRACT_ID" check_in --guest "$GUEST" --event-id "$EVENT_ID" --secret "$SECRET1")
 if echo "$REPLAY" | grep -qE "error"; then ok "check-in replay rejected on-chain"; else bad "replay accepted?!"; fi
 GUEST_AFTER_CI=$(readjson "$GUEST_SECRET" "$XLM_SAC" balance --id "$GUEST" | tr -dc '0-9')
-# The deposit is refunded minus the guest's own network fees (approve + reserve
-# txs); anything within FEE_SLACK of the pre-reserve balance proves the refund.
+# The deposit is refunded minus the guest's own network fees (the reserve tx);
+# anything within FEE_SLACK of the pre-reserve balance proves the refund.
 FEE_SLACK=1000000
 if [ "$GUEST_AFTER_CI" -ge $((GUEST_BEFORE - FEE_SLACK)) ] && [ "$GUEST_AFTER_CI" -gt "$GUEST_AFTER_RESERVE" ]; then
   ok "guest refunded INSTANTLY at check-in ($GUEST_AFTER_RESERVE -> $GUEST_AFTER_CI stroops)"

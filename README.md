@@ -5,7 +5,7 @@
 **Tags:** `stellar` · `soroban` · `rust` · `react` · `typescript` · `web3` · `events` · `rsvp` · `xlm` · `usdc` · `freighter` · `blockchain` · `hackathon` · `smart-contracts` · `stellar-hacks`
 
 [![Stellar Testnet](https://img.shields.io/badge/network-Stellar%20Testnet-7c8cf8)](https://stellar.expert/explorer/testnet)
-[![Contract](https://img.shields.io/badge/contract-verified%20on--chain-34d399)](https://stellar.expert/explorer/testnet/contract/CBVVTYYDMKQIRL64MXZ4NK5KMP57PKF72HKWYNXNR2OYYHY3ZYDIMXNL)
+[![Contract](https://img.shields.io/badge/contract-verified%20on--chain-34d399)](https://stellar.expert/explorer/testnet/contract/CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-8fa0bf)](LICENSE)
 [![CI](https://github.com/Abd00lmalik/turnupnow/actions/workflows/ci.yml/badge.svg)](https://github.com/Abd00lmalik/turnupnow/actions/workflows/ci.yml)
 
@@ -27,7 +27,7 @@ TurnUp is the radical-but-simple fix pioneered by its Gno.land predecessor, rebu
 | Step | Guest | Organizer |
 | --- | --- | --- |
 | Create | — | Pick deposit (XLM/USDC), capacity, schedule, no-show policy; lock an organizer **bond**. |
-| Reserve | One wallet approval: `approve` + escrow happen in a **single transaction**. | Watch spots fill on-chain. |
+| Reserve | One wallet approval: the contract escrows the deposit in a **single signed operation**. | Watch spots fill on-chain. |
 | Transfer | Offer a spot to any wallet; the receiver accepts and inherits the ticket. | — |
 | Check-in | Scan the event's check-in QR at the venue — your deposit refunds **instantly**, replays are impossible. | Display the event QR; rotate the code any time. |
 | Settle | Get outcome receipts. | Bond returns; no-show deposits pay out per policy. **Anyone** can call settlement after the event ends. |
@@ -97,10 +97,9 @@ sequenceDiagram
     participant T as XLM/USDC SAC
     participant O as Organizer (wallet)
 
-    Note over G,C: Reserve — ONE transaction, ONE approval
-    G->>T: approve(turnup, deposit)  [op 1]
-    G->>C: reserve(event)             [op 2]
-    C->>T: transfer_from(guest → contract, deposit)
+    Note over G,C: Reserve — ONE transaction, ONE operation, ONE approval
+    G->>C: reserve(event)
+    C->>T: transfer(guest → contract, deposit)  [nested, covered by the same signature]
     C-->>G: reservation ACTIVE
 
     Note over G,T: Check-in — the guest scans the event QR
@@ -142,7 +141,7 @@ stateDiagram-v2
 
 | Function | Who | What |
 | --- | --- | --- |
-| `create_event` | organizer | Validate schedule (`now < cutoff ≤ check-in open < end`), capacity 1–500, positive deposit, valid policy; escrow the bond via SAC `transfer_from`. |
+| `create_event` | organizer | Validate schedule (`now < cutoff ≤ check-in open < end`), capacity 1–500, positive deposit, valid policy; escrow the bond via a nested SAC `transfer`. |
 | `reserve` | guest | One-per-wallet, capacity, cutoff enforced on-chain; pulls the deposit in the same transaction. |
 | `offer_transfer` / `revoke_transfer_offer` / `accept_transfer` | holder / receiver | Free spot transfer; deposit liability and ticket nonce move with it; ambiguity (two offers to one wallet) is rejected. |
 | `activate_checkin` | organizer (identity checked) | Opens the check-in window. |
@@ -167,7 +166,7 @@ cargo build --target wasm32v1-none --release
 - **XLM** — native asset via its Stellar Asset Contract; the SAC address is **derived at runtime** from the network passphrase (verified live: `symbol() = native`, `decimals() = 7`).
 - **USDC** — Circle's official native USDC (`GBBD47IF…FLA5` on Testnet, `GA5ZSEJY…` on Mainnet); the SAC address is derived the same way (verified live: `symbol() = USDC`, `decimals() = 7`).
 - Amounts are integers in the asset's smallest unit, exactly as stored; the UI reads `decimals()` from each token contract itself — nothing is hardcoded, so any future SAC asset works.
-- Deposits and bonds are pulled via the SAC **allowance flow** (`approve` then `transfer_from` with the contract itself as spender) — the frontend batches approve + action into **one transaction**, so the user signs once and the approval is capped at the exact deposit.
+- Deposits and bonds are pulled via a **nested SAC `transfer`** inside the same invocation (the user's single signature covers the SAC's internal `require_auth`) — one operation per wallet action, no allowance state is ever created. The public Soroban RPC simulates **one operation per transaction**, so the app never batches a separate `approve` operation (and Soroban's root-authorization rule forbids contracts from creating allowances on a user's behalf anyway).
 
 ## Wallet (no mocks, no demo balances)
 
@@ -178,22 +177,21 @@ cargo build --target wasm32v1-none --release
 
 | | |
 | --- | --- |
-| Contract id | `CBVVTYYDMKQIRL64MXZ4NK5KMP57PKF72HKWYNXNR2OYYHY3ZYDIMXNL` |
+| Contract id | `CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF` |
 | Network | Stellar Testnet (`Test SDF Network ; September 2015`) |
 | RPC | `https://soroban-testnet.stellar.org` |
-| Deployer | `GCOET5UT5R7LRKC7BTKHVLJZXSIFUOMMNINWKVQVBBNFBGDFFU6UM3AD` (throwaway Testnet key, created via Friendbot) |
-| Deploy link | [lab.stellar.org/r/testnet/contract/CBVVTYYD…](https://lab.stellar.org/r/testnet/contract/CBVVTYYDMKQIRL64MXZ4NK5KMP57PKF72HKWYNXNR2OYYHY3ZYDIMXNL) |
+| Deployer | `GCGXE7TJZGBINLWQQJV5FYD3UXFBGS3E55SG` (dedicated Testnet wallet) |
+| Deploy link | [lab.stellar.org/r/testnet/contract/CD5YV7…](https://lab.stellar.org/r/testnet/contract/CD5YV7WMXXEQUKXY6RNTAUF3G2GKUVWWKACFXMWQBYLN2INKZAI4JMJF) |
 
-The full product lifecycle was verified **against this deployment** by `scripts/testnet-smoke.sh` — **20/20 checks pass**, covering: bond escrow, the `get_event_qr` payload format, deposit escrow, duplicate-reservation rejection, check-in window enforcement, non-organizer activation rejection, no-reservation check-in rejection, wrong-secret QR rejection (#24), instant guest check-in refund, replay rejection, non-organizer rotation rejection, QR rotation (payload follows), stale-QR rejection (#24), permissionless settlement, no-show deposit distribution, and bond return. Transactions from the verified lifecycle run, in run order:
+The full product lifecycle was verified **against this deployment** by `scripts/testnet-smoke.sh` — **19/19 checks pass** (single-operation transactions throughout: the contract pulls escrowed funds via a nested SAC transfer, so no allowance step exists), covering: bond escrow, the `get_event_qr` payload format, deposit escrow, duplicate-reservation rejection, check-in window enforcement, non-organizer activation rejection, no-reservation check-in rejection, wrong-secret QR rejection (#24), instant guest check-in refund, replay rejection, non-organizer rotation rejection, QR rotation (payload follows), stale-QR rejection (#24), permissionless settlement, no-show deposit distribution, and bond return. Transactions from the verified lifecycle run, in run order:
 
-- `4134cacac…` — [organizer bond allowance (`approve`)](https://stellar.expert/explorer/testnet/tx/4134cacacd7b7fe8dd33441299af50648f46df9cbc625f6257c6f4869ee32c17)
-- `7ba45c29…` — [create event with escrowed 2 XLM bond + check-in secret](https://stellar.expert/explorer/testnet/tx/7ba45c29b1606d9451848c18eade70c057e51f66f4b1dc64a5adc5dd0f098c77)
-- `4362706d…` — [guest deposit allowance (`approve`)](https://stellar.expert/explorer/testnet/tx/4362706d992add92c68cd2806f76ae9f0bbea8f806d59186f7d718f8addf746f)
-- `4548f4a8…` — [guest reserve: 1 XLM escrowed](https://stellar.expert/explorer/testnet/tx/4548f4a8766cac4b3edd157ce25d15e67e784c37d7a242d19757fda3658719a4)
-- `029b8c7e…` — [activate check-in](https://stellar.expert/explorer/testnet/tx/029b8c7e4b12c8af39ac94debc55623eefc65809d0943198b0b653256d05f5dd)
-- `cc687b47…` — [guest checks in by scanning the event QR; the deposit refunds in the same transaction](https://stellar.expert/explorer/testnet/tx/cc687b479c3a23af3edf254293740765be6e33c6b65186258e70536955a25a7b)
-- `24d878c6…` — [organizer rotates the check-in secret (stale QR revoked)](https://stellar.expert/explorer/testnet/tx/24d878c60cdf99ab10a00a259d2823ee5154787e50fecab2f1a3aa270fd10a2e)
-- `f603339b…` — [permissionless settlement: no-show deposit to the attendee, bond returned](https://stellar.expert/explorer/testnet/tx/f603339bc2371de78116c5290d27a9c8ace1d2191fa1da41d408340bc4c7f516)
+- `47a3b431…` — [create event with escrowed 2 XLM bond + check-in secret (single operation)](https://stellar.expert/explorer/testnet/tx/47a3b431b20ccc1c74ebe2e3f8bc6e3b021b5e0af8fa51f734df233a47ca4227)
+- `41703218…` — [guest reserve: 1 XLM escrowed (single operation, no approve)](https://stellar.expert/explorer/testnet/tx/417032182d3f3b2438845f8bde5807c007199ea310fc4a67916f3fa7f1886be1)
+- `f6974da7…` — [second guest (no-show) reserves](https://stellar.expert/explorer/testnet/tx/f6974da71ef07f12861e186e46ce8faca69926eed982c0faef2de4f91903772e)
+- `a2dfbd19…` — [activate check-in](https://stellar.expert/explorer/testnet/tx/a2dfbd19575babd0dd2316789ca4665325705af39e1da56117678b75063b39a0)
+- `77114423…` — [guest checks in by scanning the event QR; the deposit refunds in the same transaction](https://stellar.expert/explorer/testnet/tx/771144235a1c30721b1f840c945190e1aad1882ca987e06a73a6273c02d35913)
+- `4d54c14c…` — [organizer rotates the check-in secret (stale QR revoked)](https://stellar.expert/explorer/testnet/tx/4d54c14c804e3ecc18e56a8353e4e222f7347d25cacda3f2643cdb515581cfa2)
+- `0623fe3d…` — [permissionless settlement: no-show deposit to the attendee, bond returned](https://stellar.expert/explorer/testnet/tx/0623fe3de079627b8f74cc72b514a88ad11e37d0a9cd4fa63e3efa220e89f0cf)
 
 ## Repository layout
 

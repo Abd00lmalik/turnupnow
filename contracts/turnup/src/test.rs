@@ -30,8 +30,6 @@ const CUTOFF: u64 = T0 + 3600;
 const CHECKIN_OPEN: u64 = T0 + 7200;
 const END: u64 = T0 + 10_800;
 const EVENT_TIME: u64 = T0 + 9_800;
-const LEDGER_EXP: u32 = 1_000_000; // allowance expiration ledger (test)
-
 /// The organizer-chosen event check-in secret (mirrors the Gno.land
 /// predecessor's CreateEvent ... secret argument). >= 8 chars.
 const SECRET: &str = "tu-checkin-secret-01";
@@ -115,8 +113,8 @@ fn create_default_event(ctx: &Ctx<'_>, organizer: &Address, cap: u32) -> u32 {
     let loc = SString::from_str(env, "Ado Bayero Mall, Kano");
     let online = SString::from_str(env, "");
     let beneficiary: Option<Address> = None;
-    // Organizer approves this contract as spender for the bond.
-    ctx.token.approve(organizer, &ctx.contract_id, &BOND, &LEDGER_EXP);
+    // The contract pulls the bond via nested transfer (no allowance), so no
+    // external approve is needed - one signature, one op.
     ctx.client.create_event(
         organizer,
         &name,
@@ -149,9 +147,7 @@ fn create_event_with(
     let desc = SString::from_str(env, "Custom description");
     let loc = SString::from_str(env, "Lagos Island");
     let online = SString::from_str(env, "");
-    if bond > 0 {
-        ctx.token.approve(organizer, &ctx.contract_id, &bond, &LEDGER_EXP);
-    }
+    // No external approve: create_event pulls the bond via nested transfer.
     ctx.client.create_event(
         organizer,
         &name,
@@ -179,10 +175,9 @@ fn check_in_ok(ctx: &Ctx<'_>, event: &u32, attendee: &Address) {
         .check_in(attendee, event, &SString::from_str(ctx.env, SECRET));
 }
 
-/// Approve the contract as spender for the deposit, then reserve (mirrors the
-/// single-transaction flow the frontend builds: approve + reserve in one tx).
+/// Reserve a spot (the contract pulls the deposit via nested transfer; the
+/// frontend sends a single-operation transaction).
 fn reserve_ok(ctx: &Ctx<'_>, guest: &Address, event: &u32) {
-    ctx.token.approve(guest, &ctx.contract_id, &DEPOSIT, &LEDGER_EXP);
     ctx.client.reserve(guest, event)
 }
 

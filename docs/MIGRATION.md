@@ -59,11 +59,15 @@ explicitly opt-in, clearly labeled Preview mode was carried over unchanged.
 
 - Gno: deposits attached to the realm call in ugnot.
 - Stellar: deposits are pulled through the asset's **Stellar Asset Contract**
-  (`transfer_from`) with the **allowance flow** — the frontend batches
-  `approve` + `reserve` into **one transaction**, so the user still signs
-  once. Amounts are integer smallest-units; decimals are read from each
-  token contract at runtime (`decimals()`), never hardcoded, so the app is
-  asset-agnostic by construction.
+  via a **nested `transfer`** inside the same invocation — the SAC's internal
+  `require_auth` rides the user's single signature, so every wallet action
+  stays **one operation, one approval**. (The public Soroban RPC simulates
+  one operation per transaction, and Soroban's root-authorization rule
+  forbids contracts from granting allowances on a user's behalf, so the
+  allowance flow is deliberately not used.) Amounts are integer
+  smallest-units; decimals are read from each token contract at runtime
+  (`decimals()`), never hardcoded, so the app is asset-agnostic by
+  construction.
 - The XLM and USDC SAC addresses are **derived at runtime** from the network
   passphrase + issuer (verified live on Testnet), rather than trusted from
   constants.
@@ -165,8 +169,9 @@ Stellar redesign:
 
 The Gno version's filetests (deposit/check-in/refund, no-show settlement,
 QR isolation) map 1:1 onto `contracts/turnup/src/test.rs` (12 suites) and
-the live Testnet smoke run (`scripts/testnet-smoke.sh`, 20/20), which
-additionally exercises the two-token allowance flow, the event-QR check-in
-model (secret issue → scan → verify → rotate → stale-QR rejection) and
-permissionless settlement against the real network. The frontend carries its
-own vitest suites (20 files / 169 tests) migrated with it.
+the live Testnet smoke run (`scripts/testnet-smoke.sh`, 19/19, single-
+operation transactions throughout), which additionally exercises the
+two-token nested-transfer pull, the event-QR check-in model (secret issue
+→ scan → verify → rotate → stale-QR rejection) and permissionless settlement
+against the real network. The frontend carries its own vitest suites (20
+files / 169 tests) migrated with it.

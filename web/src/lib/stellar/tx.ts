@@ -8,8 +8,8 @@
  * No financial rules are computed here; amounts come from contract reads
  * (event.depositStroops).
  *
- * The pipeline per action (one transaction, one approval):
- *   build (allowance op + contract call) -> prepare (on-chain simulation;
+ * The pipeline per action (one transaction, one operation, one approval):
+ *   build (the contract call) -> prepare (on-chain simulation;
  *   a contract rejection surfaces its real reason BEFORE the wallet opens)
  *   -> sign in Freighter -> send to Soroban RPC -> poll to a definitive
  *   status (hash is the source of truth).
@@ -26,7 +26,7 @@ import {
   CONTRACT_ID,
   NETWORK_PASSPHRASE,
 } from "@/lib/config";
-import { server, latestLedger } from "@/lib/stellar/read";
+import { server } from "@/lib/stellar/read";
 import { assetById } from "@/lib/stellar/assets";
 import {
   scAddress,
@@ -45,15 +45,15 @@ import {
 } from "@/lib/wallet/freighter";
 
 /** One contract invocation, as the app builds it. Mirrors the original
- *  RealmCall: target function, argument list, optional coin envelope. */
+ *  RealmCall: target function, argument list. Escrowed funds (deposit or
+ *  bond) are pulled by the contract itself via a nested SAC transfer covered
+ *  by the user's single signature — no allowance operation is needed because
+ *  the Soroban RPC simulates one operation per transaction. */
 export interface ContractCall {
   /** Contract function name. */
   func: string;
   /** Encoded ScVal arguments (built lazily; some need a ledger read). */
   args: () => Promise<xdr.ScVal[]>;
-  /** Optional SAC allowance the SAME transaction must grant first
-   *  (deposit or bond escrow: approve + call in one signed tx). */
-  allowance?: { sac: string; amount: number };
   /** Human label for the wallet approval. */
   approvalLabel?: string;
 }
@@ -158,26 +158,6 @@ function prepareFailure(e: unknown): Error {
   );
 }
 
-/** Build the SAC approve operation for the allowance flow (deposit or
- *  bond): the user grants it in the SAME transaction as the action, so
- *  reserve/create remain single-approval actions. */
-async function buildApproveOp(
-  userAddress: string,
-  sacContractId: string,
-  amountStroops: number,
-): Promise<xdr.Operation> {
-  const sequence = await latestLedger();
-  /* Generous one-hour window; the allowance is consumed immediately. */
-  const expiration = sequence + 720;
-  return new Contract(sacContractId).call(
-    "approve",
-    scAddress(userAddress), // from (the user signs)
-    scAddress(CONTRACT_ID), // spender: the TurnUp contract
-    scI128(amountStroops),
-    scU32(expiration),
-  );
-}
-
 /** The connected Freighter address (the tx source; throws when none). */
 async function currentAddress(): Promise<string> {
   const { getAddress } = await import("@stellar/freighter-api");
@@ -223,16 +203,12 @@ export async function submitContractTx(call: ContractCall): Promise<TxResult> {
     );
   }
 
+  /* 2. Build the single-operation transaction: the contract call. */
   const builder = new TransactionBuilder(account, {
     fee: "100",
     networkPassphrase: NETWORK_PASSPHRASE,
   }).setTimeout(0);
 
-  if (call.allowance) {
-    builder.addOperation(
-      await buildApproveOp(address, call.allowance.sac, call.allowance.amount),
-    );
-  }
   builder.addOperation(
     new Contract(CONTRACT_ID).call(call.func, ...(await call.args())),
   );
@@ -372,18 +348,19 @@ export async function confirmTransaction(
 /* ---- callers (argument shapes mirror the contract signatures) ---- */
 
 /** Reserve: the guest escrows exactly the deposit (from contract data),
- *  in the event's deposit asset, in one signed transaction. */
+ *  in the event's deposit asset; the contract pulls it via nested transfer
+ *  in one signed operation. The deposit/asset parameters are kept for
+ *  interface parity with the original RealmCall shape (the contract, not
+ *  the app, is the source of truth for the amount actually moved). */
 export function txReserve(
   from: string,
   eventId: number,
-  depositStroops: number,
-  asset: AssetCode,
+  _depositStroops: number,
+  _asset: AssetCode,
 ): ContractCall {
-  const info = assetById(asset);
   return {
     func: "reserve",
     args: async () => [scAddress(from), scU32(eventId)],
-    allowance: { sac: info.sac, amount: depositStroops },
     approvalLabel: "Reserve your spot",
   };
 }
@@ -491,7 +468,8 @@ export interface CreateEventArgs {
   checkInSecret: string;
 }
 
-/** CreateEvent with the optional bond escrowed in the same transaction. */
+/** CreateEvent; the optional bond is escrowed by the contract itself via a
+ *  nested transfer covered by the same single signature. */
 export function txCreateEvent(from: string, a: CreateEventArgs): ContractCall {
   const info = assetById(a.asset);
   return {
@@ -514,8 +492,6 @@ export function txCreateEvent(from: string, a: CreateEventArgs): ContractCall {
       scI128(a.bondStroops),
       scStr(a.checkInSecret),
     ],
-    allowance:
-      a.bondStroops > 0 ? { sac: info.sac, amount: a.bondStroops } : undefined,
     approvalLabel: "Create your event",
   };
 }

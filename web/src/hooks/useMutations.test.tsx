@@ -412,11 +412,11 @@ describe("useReserve (live)", () => {
     });
 
     expect(mockSubmit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        func: "reserve",
-        allowance: expect.objectContaining({ amount: 50_000_000 }),
-      }),
+      expect.objectContaining({ func: "reserve" }),
     );
+    /* single-op pull: no allowance field anymore — the contract pulls the
+       deposit via a nested transfer under the same signature */
+    expect("allowance" in mockSubmit.mock.calls[0][0]).toBe(false);
   });
 
   it("resolves immediately on commit evidence even while chain reads fail (the display catches up later)", async () => {
