@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +19,6 @@ const GUEST = "g1" + "b".repeat(38);
 vi.mock("@/lib/wallet/WalletProvider", () => ({
   useApp: () => ({ wallet: { status: "connected" as const, address: GUEST } }),
 }));
-
 vi.mock("@/hooks/useMutations", () => ({
   useReserve: () => ({ isPending: false, mutate: vi.fn() }),
   useAcceptTransfer: () => ({ isPending: false, mutate: vi.fn() }),
@@ -67,10 +66,15 @@ let eventQuery: {
   refetch: ReturnType<typeof vi.fn>;
 };
 let spots: unknown[] = [];
+/* The contract's participant gate, as the useSettlementEligible hook would
+   deliver it: true when the connected wallet has an on-chain participation
+   record for the event, false when not, undefined while unreadable. */
+let settleEligibility: boolean | undefined;
 vi.mock("@/hooks/useEvents", () => ({
   useEvent: () => eventQuery,
   useMySpots: () => ({ pairs: spots }),
   useIncomingOffer: () => ({ data: null }),
+  useSettlementEligible: () => ({ data: settleEligibility }),
 }));
 
 function ui(path: string) {
@@ -92,6 +96,7 @@ function ui(path: string) {
 beforeEach(() => {
   settleMutate.mockClear();
   spots = [];
+  settleEligibility = false;
   eventQuery = {
     data: event({}),
     isLoading: false,
@@ -159,21 +164,23 @@ describe("EventDetailPage reliability", () => {
     expect(screen.queryByText(/^settled/i)).not.toBeInTheDocument();
   });
 
-  it("offers permissionless settlement to ANY connected wallet once the event has ended", () => {
-    /* an ended-but-unsettled event the viewer did not organize and has no
-       reservation on: settlement is still offered (permissionless) */
+  it("offers settlement to an eligible participant once the event has ended", () => {
+    /* an ended-but-unsettled event the connected wallet PARTICIPATED in:
+       the contract's participant gate recognises the wallet, so the card
+       and its button render (settlement is participant-triggered) */
     eventQuery.data = event({
       status: EventStatus.CheckInActive,
       endTime: NOW - 3_600,
       reservationCutoff: NOW - 86_400,
     });
+    settleEligibility = true;
     render(ui("/app/events/12"));
 
     expect(
       screen.getByRole("button", { name: /settle this event now/i }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/permissionless/i),
+      screen.getByText(/you reserved a spot for this event|recognizes your participation/i),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /settle this event now/i }));
@@ -181,6 +188,33 @@ describe("EventDetailPage reliability", () => {
       onSuccess: expect.any(Function),
       onError: expect.any(Function),
     }));
+  });
+
+  it("offers no settlement to a wallet that is not a participant of the event", () => {
+    /* same ended-but-unsettled event, but the connected wallet never
+       reserved a spot for it (and transferred nothing away): the
+       participant gate keeps the settlement card away entirely */
+    eventQuery.data = event({
+      status: EventStatus.CheckInActive,
+      endTime: NOW - 3_600,
+      reservationCutoff: NOW - 86_400,
+    });
+    settleEligibility = false;
+    render(ui("/app/events/12"));
+
+    expect(
+      screen.queryByRole("button", { name: /settle this event now/i }),
+    ).not.toBeInTheDocument();
+    expect(settleMutate).not.toHaveBeenCalled();
+
+    /* an unreadable eligibility read (undefined) must behave the same:
+       never offer a settlement the contract would reject */
+    settleEligibility = undefined;
+    cleanup();
+    render(ui("/app/events/12"));
+    expect(
+      screen.queryByRole("button", { name: /settle this event now/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("offers no settlement while the event is still running", () => {

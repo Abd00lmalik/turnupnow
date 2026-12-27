@@ -220,7 +220,7 @@ describe("event lifecycle transitions (issue: blank at scheduled time)", () => {
     expect(endedCls.category).toBe("ended");
     expect(endedCls.settlement).toBe("awaiting");
 
-    /* 4. the permissionless Settle lands: settled, with the outcome */
+    /* 4. the participant-triggered Settle lands: settled, with the outcome */
     const settled = {
       ...ended,
       status: EventStatus.Settled,

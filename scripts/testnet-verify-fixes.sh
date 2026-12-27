@@ -17,8 +17,11 @@
 #     6. g2 checks in with the event QR (instant refund, replay rejected).
 #   PART C  Organizer no-show settlement (the undistributed-bond defect)
 #     7. A second event where the organizer never activates check-in.
-#     8. After the end time ANY wallet settles: every holder is refunded AND
-#        the bond is split among them; the organizer recovers NOTHING.
+#     8. After the end time an ELIGIBLE PARTICIPANT settles: every holder is
+#        refunded AND the bond is split among them; the organizer recovers
+#        NOTHING. Unrelated wallets are rejected with contract error #39
+#        (SettlementCallerIneligible), and the is_settlement_eligible read
+#        mirrors the participant gate exactly.
 #     9. A second settle attempt is rejected (idempotent, no double payout).
 #
 # Keys are read from environment variables ONLY — never hardcode secrets:
@@ -26,7 +29,7 @@
 #   export TURNUP_DEPLOYER_SECRET="S..."   # organizer
 #   export TURNUP_GUEST_SECRET="S..."      # g1 (transfers, then re-reserves)
 #   export TURNUP_RECEIVER_SECRET="S..."   # g2 (receives, checks in)
-#   export TURNUP_NOSHOW_SECRET="S..."     # no-show + permissionless settler
+#   export TURNUP_NOSHOW_SECRET="S..."     # no-show + participant settler
 #
 # Optional:
 #   TURNUP_NETWORK (default: testnet)
@@ -105,7 +108,7 @@ echo " contract : $CONTRACT_ID"
 echo " organizer: $DEPLOYER"
 echo " g1       : $G1"
 echo " g2       : $G2"
-echo " settler  : $NOSHOW"
+echo " settler  : $NOSHOW (a participant of event #2)"
 echo "======================================================================"
 
 NOW=$(date +%s)
@@ -226,9 +229,20 @@ if [ "$NEW_END" -gt "$END2" ]; then WAIT_END=$NEW_END; else WAIT_END=$END2; fi
 WAIT_UNTIL=$((WAIT_END+12))
 while [ "$(date +%s)" -lt "$WAIT_UNTIL" ]; do sleep 10; echo "  … waiting (final end $WAIT_END)"; done
 
-echo "== 8. PERMISSIONLESS SETTLEMENT + ORGANIZER NO-SHOW BOND =="
-# Event #2: settled by the NOSHOW wallet itself (an involved guest, not the
-# organizer). Organizer never activated check-in.
+echo "== 8. PARTICIPANT-TRIGGERED SETTLEMENT + ORGANIZER NO-SHOW BOND =="
+# Event #2: organizer never activated check-in. The participant gate first:
+# is_settlement_eligible must accept a holder (g1) and reject the organizer
+# (no reservation of their own), and an unrelated settle attempt must be
+# rejected on-chain with #39 while moving nothing.
+ELIG_G1=$(readjson "$GUEST_SECRET" is_settlement_eligible --event-id "$EVENT2" --wallet "$G1" | tr -d '"' | tr -d '[:space:]')
+ELIG_ORG=$(readjson "$DEPLOYER_SECRET" is_settlement_eligible --event-id "$EVENT2" --wallet "$DEPLOYER" | tr -d '"' | tr -d '[:space:]')
+if [ "$ELIG_G1" = "true" ]; then ok "is_settlement_eligible: holder g1 may settle event #2"; else bad "is_settlement_eligible(g1, event #2): $ELIG_G1"; fi
+if [ "$ELIG_ORG" = "false" ]; then ok "is_settlement_eligible: the reservation-less organizer may NOT settle event #2"; else bad "is_settlement_eligible(organizer, event #2): $ELIG_ORG"; fi
+ORG_BEFORE_GATE=$(balance "$DEPLOYER")
+DENIED=$(try_invoke "$DEPLOYER_SECRET" settle --caller "$DEPLOYER" --event-id "$EVENT2")
+if echo "$DENIED" | grep -q '#39'; then ok "unrelated wallet (the organizer, no reservation) cannot settle event #2 (#39 SettlementCallerIneligible)"; else bad "outsider settle not rejected: $(echo "$DENIED" | tr '\n' ' ' | head -c 200)"; fi
+if [ "$(balance "$DEPLOYER")" -eq "$ORG_BEFORE_GATE" ]; then ok "the rejected settle moved nothing"; else bad "organizer balance moved on a rejected settle"; fi
+# Settled by the NOSHOW wallet itself - an involved guest (a participant).
 ORG_MID=$(balance "$DEPLOYER")
 G1_MID=$(balance "$G1"); NOSHOW_MID=$(balance "$NOSHOW")
 invoke "$NOSHOW_SECRET" settle --caller "$NOSHOW" --event-id "$EVENT2" >/dev/null
@@ -243,14 +257,24 @@ SETTLE2_AGAIN=$(try_invoke "$NOSHOW_SECRET" settle --caller "$NOSHOW" --event-id
 if echo "$SETTLE2_AGAIN" | grep -q '#27'; then ok "second settle of event #2 rejected (#27 AlreadyTerminal) - no double payout"; else bad "double settle not rejected: $SETTLE2_AGAIN"; fi
 # (event #1 settles below; the final zero-balance check reconciles everything)
 
-# Event #1: settle by an unrelated wallet (noshow). g1 no-showed its new
+# Event #1: NOSHOW never joined this event, so it is an unrelated wallet
+# here: its settle must be rejected with #39. The settlement is then
+# triggered by g2 (the attendee - a participant). g1 no-showed its new
 # spot; the forfeited deposit goes to the only attendee (g2); bond returns
 # to the organizer (the event completed).
-G1_MID1=$(balance "$G1"); G2_MID1=$(balance "$G2"); ORG_MID1=$(balance "$DEPLOYER")
-invoke "$NOSHOW_SECRET" settle --caller "$NOSHOW" --event-id "$EVENT1" >/dev/null
+ELIG_G2=$(readjson "$RECEIVER_SECRET" is_settlement_eligible --event-id "$EVENT1" --wallet "$G2" | tr -d '"' | tr -d '[:space:]')
+ELIG_OUT=$(readjson "$NOSHOW_SECRET" is_settlement_eligible --event-id "$EVENT1" --wallet "$NOSHOW" | tr -d '"' | tr -d '[:space:]')
+if [ "$ELIG_G2" = "true" ]; then ok "is_settlement_eligible: attendee g2 may settle event #1"; else bad "is_settlement_eligible(g2, event #1): $ELIG_G2"; fi
+if [ "$ELIG_OUT" = "false" ]; then ok "is_settlement_eligible: non-participant noshow may NOT settle event #1"; else bad "is_settlement_eligible(noshow, event #1): $ELIG_OUT"; fi
+G1_MID1=$(balance "$G1"); G2_MID1=$(balance "$G2"); ORG_MID1=$(balance "$DEPLOYER"); NOSHOW_MID1=$(balance "$NOSHOW")
+DENIED1=$(try_invoke "$NOSHOW_SECRET" settle --caller "$NOSHOW" --event-id "$EVENT1")
+if echo "$DENIED1" | grep -q '#39'; then ok "a non-participant cannot settle event #1 (#39 SettlementCallerIneligible)"; else bad "non-participant settle not rejected: $(echo "$DENIED1" | tr '\n' ' ' | head -c 200)"; fi
+if [ "$(balance "$NOSHOW")" -eq "$NOSHOW_MID1" ]; then ok "the rejected settle moved nothing"; else bad "non-participant balance moved on a rejected settle"; fi
+invoke "$RECEIVER_SECRET" settle --caller "$G2" --event-id "$EVENT1" >/dev/null
 G1_SETTLED1=$(balance "$G1"); G2_SETTLED1=$(balance "$G2"); ORG_SETTLED1=$(balance "$DEPLOYER")
 if [ "$((G1_SETTLED1 - G1_MID1))" -eq "0" ]; then ok "event #1 g1 (no-show): forfeited its new deposit"; else bad "event #1 g1 delta: $((G1_SETTLED1 - G1_MID1))"; fi
-if [ "$((G2_SETTLED1 - G2_MID1))" -eq "$DEPOSIT" ]; then ok "event #1 g2 (attendee): received the no-show's forfeited deposit"; else bad "event #1 g2 delta: $((G2_SETTLED1 - G2_MID1))"; fi
+G2_DELTA1=$((G2_SETTLED1 - G2_MID1))
+if [ "$G2_DELTA1" -ge "$((DEPOSIT - 100000))" ] && [ "$G2_DELTA1" -le "$DEPOSIT" ]; then ok "event #1 g2 (attendee, also the settler): received the no-show's forfeited deposit ($G2_DELTA1, own settle tx fee included)"; else bad "event #1 g2 delta: $G2_DELTA1"; fi
 if [ "$((ORG_SETTLED1 - ORG_MID1))" -eq "$BOND" ]; then ok "event #1 organizer: bond returned (completed settlement)"; else bad "event #1 organizer delta: $((ORG_SETTLED1 - ORG_MID1))"; fi
 OUTCOME1=$(readjson "$DEPLOYER_SECRET" get_event --event-id "$EVENT1" | python3 -c "import json,sys; print(json.load(sys.stdin)['outcome'])" 2>/dev/null)
 if [ "$OUTCOME1" = "1" ]; then ok "event #1 outcome == COMPLETED (1)"; else bad "event #1 outcome: $OUTCOME1"; fi

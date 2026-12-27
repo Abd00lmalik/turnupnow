@@ -219,6 +219,27 @@ export function useIncomingOffer(eventId: number) {
   });
 }
 
+/**
+ * May the connected wallet trigger settlement of this event (the
+ * contract's participant gate: a current or past reservation, an
+ * accepted-transfer history entry, or the organizer of an event nobody
+ * ever reserved)? Undefined while unreadable or unconnected - the
+ * settlement card only renders on a definitive true.
+ */
+export function useSettlementEligible(eventId: number) {
+  const { wallet } = useApp();
+  return useQuery<boolean>({
+    queryKey: ["settlement-eligible", eventId, wallet.address],
+    queryFn: async () => {
+      if (!wallet.address) return false;
+      return (await views()).fetchSettlementEligibleLive(eventId, wallet.address);
+    },
+    enabled: Boolean(wallet.address),
+    staleTime: 15_000,
+    refetchInterval: LIVE_REFETCH_INTERVAL_MS,
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Windowed discovery + Show More pagination (Phase 3)                 */
 /* ------------------------------------------------------------------ */

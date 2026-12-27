@@ -19,7 +19,7 @@ views), the React frontend and `handoff.md`'s complete bug history.
 | Organizer bond, distributed to depositors on cancel; back to organizer on completed settlement | Same. |
 | **Organizer-failure protection** (check-in never activated ⇒ all refunded + bond split) | Same. |
 | **Zero-attendance protection** (activated but nobody checked in ⇒ all refunded, policy overridden) | Same. |
-| Permissionless settlement after the end — nobody can hold funds hostage | Same, plus the app surfaces the button to *anyone* on the event page. |
+| Participant-triggered settlement after the end — nobody can hold funds hostage, and only a wallet that actually reserved a spot can trigger it | Same rule, plus the app surfaces the settlement card to exactly the wallets the contract's participant gate accepts (`is_settlement_eligible`). |
 | Free spot transfers: offer → receiver accepts, deposit liability moves, ambiguity rejected | Same, plus a new on-chain `incoming_offer` read so receivers can *discover* offers. |
 | Event check-in QR (one shared code per event, organizer-managed secret, guests scan it at the venue) | Same, exactly: `create_event` takes the secret, `get_event_qr` issues `turnup://checkin/<id>/<secret>`, `check_in(event, secret)` verifies it on-chain, and `rotate_checkin_secret` revokes stale QRs. |
 | Event discovery: Open → Check-in live → Ended, 5 nearest + "Show more" | Same UX, rebuilt with a paginated `list_events` read. |
@@ -172,6 +172,6 @@ QR isolation) map 1:1 onto `contracts/turnup/src/test.rs` (12 suites) and
 the live Testnet smoke run (`scripts/testnet-smoke.sh`, 19/19, single-
 operation transactions throughout), which additionally exercises the
 two-token nested-transfer pull, the event-QR check-in model (secret issue
-→ scan → verify → rotate → stale-QR rejection) and permissionless settlement
+→ scan → verify → rotate → stale-QR rejection) and participant-triggered settlement
 against the real network. The frontend carries its own vitest suites (20
 files / 169 tests) migrated with it.

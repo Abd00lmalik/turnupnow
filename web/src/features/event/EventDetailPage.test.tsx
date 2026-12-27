@@ -76,6 +76,7 @@ vi.mock("@/hooks/useEvents", () => ({
   useEvent: () => ({ data: event, isLoading: false, isError: false }),
   useMySpots: () => ({ pairs: [] as { reservation: MyReservationInfo; event: EventInfo }[] }),
   useIncomingOffer: () => ({ data: null }),
+  useSettlementEligible: () => ({ data: false }),
 }));
 
 function ui() {

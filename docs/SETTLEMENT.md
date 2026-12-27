@@ -1,30 +1,55 @@
-# Settlement automation — how ended events get paid out
+# Settlement — how ended events get paid out
 
 Soroban contracts **cannot execute themselves on a timer**: there is no
-wake-on-timestamp primitive on Stellar. TurnUp therefore settles events
-through three redundant layers, none of which requires trust in a central
-operator, holds funds, or can change a settlement outcome.
+wake-on-timestamp primitive on Stellar. TurnUp settles ended events
+through **participant-triggered settlement**: once an event has ended and
+is eligible, any wallet that actually reserved a spot for that event may
+call `settle`. Nobody else can, nobody has to run any infrastructure, and
+no caller can influence a single stroop of the outcome.
 
 ```mermaid
 flowchart LR
     E["Event end_time passes"] --> C["Contract guard:<br/>settle(caller, id)<br/>requires now >= end_time"]
-    C --> P1["Frontend opportunistic card<br/>(any page viewer, one click)"]
-    C --> P2["Keeper poller<br/>(optional cron, permissionless)"]
-    C --> P3["Anyone with stellar-cli<br/>(permissionless by design)"]
+    C --> G{"Participant gate:<br/>is the caller in the contract's<br/>participation records?"}
+    G -->|no| X["SettlementCallerIneligible (#39)<br/>nothing moves"]
+    G -->|yes| P1["Frontend settlement card<br/>(the participant's event page)"]
+    G -->|yes| P2["Any participant with stellar-cli"]
     P1 --> S["Contract computes the outcome<br/>from on-chain state only"]
     P2 --> S
-    P3 --> S
     S --> OUT["refunds / forfeits / bond split<br/>+ status = SETTLED"]
     S --> DUP["second settle -> AlreadyTerminal<br/>(idempotent, no double payout)"]
 ```
 
-## Layer 1 — the permissionless contract entry point (primary)
+## Layer 1 — the participant-gated contract entry point (primary)
 
-`settle(caller, event_id)` in `contracts/turnup/src/lib.rs` may be called by
-**any account** once `ledger timestamp >= end_time`. This is the root
-guarantee: no organizer can hold guest deposits hostage by forgetting (or
-refusing) to settle, and no automation is *required* for funds to move —
-only for convenience.
+`settle(caller, event_id)` in `contracts/turnup/src/lib.rs` may be called
+once `ledger timestamp >= end_time` by an **eligible participant** only.
+Eligibility is decided exclusively by the contract's authoritative records
+for THAT event — never by anything the caller supplies:
+
+- any wallet that holds or held a reservation for the event (active,
+  checked-in, refunded or forfeited — every state keeps the record),
+- any wallet that once held a spot and transferred it away (the
+  `events_transferred` history log),
+- and, as the single strictly-necessary exception, the organizer of an
+  event **nobody ever reserved** (see below).
+
+This is the root guarantee in both directions:
+
+- **No organizer can hold guest deposits hostage** — every participant can
+  settle, so settlement never depends on the organizer remembering (or
+  bothering) to act.
+- **No unrelated wallet can trigger settlement** — a third party with no
+  stake in the event gets `SettlementCallerIneligible` (#39) and moves
+  nothing.
+
+The organizer fallback exists for one corner: an event with zero
+reservations has no participant to settle it, and its only funds are the
+organizer's own bond — without the fallback that bond would be locked
+forever once the cancel window passed (`locked == false` is exactly "no
+reservation was ever made"). On such an event no guest funds exist, and
+the only possible payout is the organizer's own bond going back to the
+organizer — the identical outcome `cancel_event` would have produced.
 
 Idempotency and determinism:
 
@@ -41,75 +66,75 @@ Idempotency and determinism:
     immutable policy (attendees/organizer/beneficiary), bond back to the
     organizer.
 - The caller has **zero influence** on any of this: `settle` takes no
-  outcome parameters.
+    outcome parameters, and which participant happens to call it changes
+    nothing (the earliest-acquisition bond rule, the attendees list and
+    the policy are all read from contract state).
 
-## Layer 2 — frontend opportunistic settlement
+The companion read `is_settlement_eligible(event_id, wallet)` returns
+exactly what the gate inside `settle` checks, so the frontend never
+offers a settlement the contract would reject.
 
-Any connected wallet viewing an event that has ended (but is not settled)
-sees a **“Settle this event now”** card on the event page — guest and
-organizer alike. The organizer's manage page offers the same action. When
-someone lands on the page after the end time, settlement is one click away,
-which in practice settles events without any infrastructure. The 20-second
+## Layer 2 — the frontend settlement card
+
+The event page shows the **"Settle this event now"** card to a connected
+wallet only when `is_settlement_eligible` is true for that wallet and the
+event has ended without being settled — so the card appears precisely for
+the wallets that can act (a current holder, a checked-in guest, a past
+transferor, or the organizer of a never-reserved event). The organizer's
+manage page offers the same action when the contract's records make them
+eligible, and explains the participant rule otherwise. The 20-second
 live-polling on these pages means the card appears without a refresh, and
 the chain-effect rescue pattern resolves the transaction even when the
 wallet never calls back.
 
-## Layer 3 — the optional keeper (`scripts/settlement-keeper.sh`)
+There is no keeper, cron job or other external service involved in
+settlement, and none is needed: every participant of an ended event is a
+potential settler, the card is one click away for exactly those wallets,
+and the contract stays the only authority.
 
-A stateless poller for unattended settlement. Deployment, operation,
-security and cost:
+## Security model
 
-**Deployment.** Any always-on machine with `stellar-cli`:
-
-```bash
-export TURNUP_CONTRACT_ID="C…"          # the deployed TurnUp contract
-export TURNUP_KEEPER_SECRET="S…"        # dedicated throwaway account
-export TURNUP_NETWORK="testnet"         # or "public"
-./scripts/settlement-keeper.sh              # foreground loop
-# or one pass per cron tick:
-*/5 * * * * cd /srv/turnup && ./scripts/settlement-keeper.sh --once
-```
-
-**Operation.** Each pass reads `event_count` and `list_events` for the newest
-window of events, then submits one `settle` per event that is due. Events
-settled by someone else (a guest, the frontend card, another keeper) are
-simply skipped — the contract rejects the redundant call with
-`AlreadyTerminal` and nothing is double-paid. Ledger timestamps, not the
-keeper's clock, decide due-ness on-chain; the keeper's clock only decides
-what it *tries*.
-
-**Security.** The keeper signs nothing but its own `settle` transactions.
-
-- It holds no custody: deposits and bonds live in the contract.
-- It has no admin rights: the contract exposes no admin functions, no
+- **No custody**: deposits and bonds live in the contract; the frontend
+  and any caller only submit transactions.
+- **No admin rights**: the contract exposes no admin functions, no
   upgrade hooks and no withdrawal paths to any key.
-- It cannot change outcomes: `settle` takes no outcome arguments; the
-  outcome is computed by the contract from its own state.
-- It cannot settle early: `SettleTooEarly` (#28) rejects any attempt before
-  the end time.
-- A leaked keeper key can, at worst, settle ended events (the intended
-  effect) and burn its own XLM on fees. Use a dedicated, low-balance,
-  throwaway account — never a user key.
-- No user signing keys ever touch the keeper; the product's transactions
-  are signed in the user's own wallet (Freighter).
+- **No outcome influence**: `settle` takes no outcome arguments; the
+  outcome is computed by the contract from its own state, and the caller
+  cannot redirect a single stroop by choosing to settle (or not).
+- **No third-party griefing**: unrelated wallets cannot settle (error
+  #39), and even for eligible participants a second settlement is
+  impossible (#27).
+- **No early settlement**: `SettleTooEarly` (#28) rejects any attempt
+  before the end time.
+- **No fund lockage**: the participant set for any event with guest funds
+  is non-empty by construction (guest funds come from reservations), and
+  the organizer fallback covers the zero-reservation corner.
 
-**Cost.** Reads are free. Each settled event is one Soroban transaction
-whose resource cost grows with the number of holders (refund transfers
-dominate). On Testnet this is effectively free; on Pubnet budget roughly
-0.01–0.1 XLM per settlement for realistic events (≤ 500 holders, the
-contract's capacity cap). A 5-minute cron is a good cadence — settlement
-latency is bounded by the cron interval, not by fees.
+## Cost
 
-## What was verified on Testnet
+Reads are free. Each settled event is one Soroban transaction whose
+resource cost grows with the number of holders (refund transfers
+dominate); the caller (a participant, or the organizer of an empty event)
+pays its own fee. On Testnet this is effectively free; on Pubnet budget
+roughly 0.01–0.1 XLM per settlement for realistic events (≤ 500 holders,
+the contract's capacity cap).
+
+## What is verified on Testnet
 
 `scripts/testnet-verify-fixes.sh` drives the live contract through:
 
-- organizer **never activating check-in** → settlement by an unrelated
-  wallet refunded every holder **and split the bond among them** (the
-  organizer recovered nothing), contract balance back to zero;
-- settlement attempted twice → `AlreadyTerminal`, balances unchanged;
-- settlement submitted by an unrelated wallet (permissionless proof);
-- uneven bond split with the remainder to the earliest holder, reconciled
-  to the stroop.
+- organizer **never activating check-in** → settlement by a participant
+  refunded every holder **and split the bond among them** (the organizer
+  recovered nothing), contract balance back to zero;
+- settlement attempted twice (by participants) → `AlreadyTerminal`,
+  balances unchanged;
+- an **unrelated wallet's** settlement attempt rejected by the live
+  contract with `SettlementCallerIneligible` (#39; the failing invoke
+  executes the real contract in simulation and moves nothing) while a
+  participant's succeeds;
+- the `is_settlement_eligible` read returning the participant gate
+  exactly (true for a reservation holder, false for an outsider);
+- uneven bond split with the remainder to the earliest holder,
+  reconciled to the stroop.
 
 See `README.md` for the deployment id, transaction hashes and results.

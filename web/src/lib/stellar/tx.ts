@@ -144,6 +144,7 @@ const CONTRACT_ERRORS: Record<number, string> = {
   36: "The check-in secret must be between 8 and 64 characters.",
   37: "The one-time edit for this event was already used.",
   38: "The event can no longer be edited (check-in has begun).",
+  39: "Only a wallet that reserved a spot for this event can settle it.",
 };
 
 export function describeContractError(code: number | null): string {

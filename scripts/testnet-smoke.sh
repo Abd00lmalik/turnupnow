@@ -203,7 +203,7 @@ fi
 STALE=$(try_invoke "$NOSHOW_SECRET" "$CONTRACT_ID" check_in --guest "$NOSHOW" --event-id "$EVENT_ID" --secret "$SECRET1")
 if echo "$STALE" | grep -qE "#24|error"; then ok "stale (pre-rotation) QR rejected on-chain (#24)"; else bad "stale secret accepted?! ($STALE)"; fi
 
-echo "== 7. settle (permissionless, by the no-show) =="
+echo "== 7. settle (participant-triggered: the no-show holds a reservation) =="
 WAIT2=$((END - $(date +%s) + 15))
 if [ "$WAIT2" -gt 0 ]; then echo "  waiting ${WAIT2}s for the event to end…"; sleep "$WAIT2"; fi
 invoke "$NOSHOW_SECRET" "$CONTRACT_ID" settle --caller "$NOSHOW" --event-id "$EVENT_ID" >/dev/null

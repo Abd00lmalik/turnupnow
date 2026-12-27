@@ -39,10 +39,12 @@ vi.mock("@/lib/stellar/tx", async (importOriginal) => {
 const fetchEventLive = vi.fn();
 const fetchEventQRLive = vi.fn();
 const fetchMyReservationsLive = vi.fn();
+const fetchSettlementEligibleLive = vi.fn(async (..._a: unknown[]) => false);
 vi.mock("@/lib/stellar/views", () => ({
   fetchEventLive: (...a: unknown[]) => fetchEventLive(...a),
   fetchEventQRLive: (...a: unknown[]) => fetchEventQRLive(...a),
   fetchMyReservationsLive: (...a: unknown[]) => fetchMyReservationsLive(...a),
+  fetchSettlementEligibleLive: (...a: unknown[]) => fetchSettlementEligibleLive(...a),
 }));
 
 vi.mock("qrcode", () => ({

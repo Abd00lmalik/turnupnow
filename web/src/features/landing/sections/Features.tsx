@@ -67,7 +67,7 @@ const features = [
   },
   {
     title: "Nobody holds funds hostage",
-    body: "Settlement is permissionless. Once an event ends, anyone can finalize payouts. The money always finds its owner.",
+    body: "Settlement is participant-driven. Once an event ends, any wallet that reserved a spot can finalize payouts. The money always finds its owner.",
     icon: (
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
         <path d="M12 3v18M5 7l14 10M19 7L5 17" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />

@@ -22,8 +22,11 @@
 //!   in one transaction) and held by this contract until resolution.
 //! - **Organizer bond**: an optional bond locked at creation. It is split
 //!   among depositors if the organizer cancels or never activates check-in.
-//! - **Permissionless settlement**: anyone may call `settle` once the event
-//!   has ended; no organizer can hold guest funds hostage.
+//! - **Participant-gated settlement**: once the event has ended, any wallet
+//!   with an on-chain participation record for that event — current holder,
+//!   checked-in guest, or a wallet that transferred its spot away — may call
+//!   `settle`. Unrelated third parties cannot. No organizer can hold guest
+//!   funds hostage, and no caller can influence payouts.
 //! - **Organizer-failure protection**: if check-in was never activated by the
 //!   end time, all deposits are refunded and the bond is split among holders.
 //! - **Zero-attendance protection**: if check-in was activated but nobody
@@ -264,6 +267,8 @@ pub enum Error {
     // One-time event editing.
     EditAlreadyUsed = 37,
     EditRequiresOpen = 38,
+    // Participant-gated settlement.
+    SettlementCallerIneligible = 39,
 }
 
 // ---------------------------------------------------------------------------
@@ -861,8 +866,18 @@ impl TurnUp {
         Ok(())
     }
 
-    /// Finalize an ended event. **Permissionless**: anyone may call it once
-    /// `end_time` has passed, so no organizer can hold guest funds hostage.
+    /// Finalize an ended event. **Participant-gated**: the caller must have
+    /// an on-chain participation record for THIS event — a reservation
+    /// (current holder, checked-in, refunded or forfeited) or an accepted
+    /// transfer history entry. Any eligible participant may call it once
+    /// `end_time` has passed, so no organizer can hold guest funds hostage,
+    /// while unrelated third parties cannot trigger it. The organizer may
+    /// settle ONLY an event nobody ever reserved (no guest funds exist;
+    /// without this fallback the bond would be permanently locked with no
+    /// participant left to release it).
+    ///
+    /// The caller has zero influence on payouts: `settle` takes no outcome
+    /// parameters and every recipient is computed from contract state.
     ///
     /// - If check-in was never activated (organizer failure): every active
     ///   reservation is refunded and the bond is split among holders.
@@ -882,6 +897,12 @@ impl TurnUp {
         }
         if now < ev.end_time {
             return Err(Error::SettleTooEarly);
+        }
+        // Participant gate: eligibility comes from the contract's own
+        // records only (see is_settlement_participant) — never from anything
+        // the caller supplies.
+        if !is_settlement_participant(&env, event_id, &caller, &ev) {
+            return Err(Error::SettlementCallerIneligible);
         }
 
         let token = token::TokenClient::new(&env, &ev.deposit_asset.clone());
@@ -1049,6 +1070,23 @@ impl TurnUp {
             }
         }
         None
+    }
+
+    /// May `wallet` trigger `settle` on this event (ignoring the time
+    /// window, which `settle` itself enforces)? Mirrors the participant gate
+    /// inside `settle` exactly, so the frontend can show the settlement
+    /// card only to wallets the contract itself would accept:
+    ///   - any wallet holding or having held a reservation for the event
+    ///     (active, checked-in, refunded or forfeited),
+    ///   - any wallet that gave its spot away through an accepted transfer,
+    ///   - the organizer, but only for an event nobody ever reserved
+    ///     (recovering their own bond back).
+    /// False for unknown events and for wallets with no participation record.
+    pub fn is_settlement_eligible(env: Env, event_id: u32, wallet: Address) -> bool {
+        match get_event(&env, event_id) {
+            Ok(ev) => is_settlement_participant(&env, event_id, &wallet, &ev),
+            Err(_) => false,
+        }
     }
 
     /// The event's check-in QR payload, exactly in the Gno.land predecessor's
@@ -1235,6 +1273,40 @@ fn remove_from_index(env: &Env, index: &Symbol, wallet: &Address, event_id: u32)
 
 fn bump_instance_ttl(env: &Env) {
     env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Does one wallet's per-wallet index (holder or transferred log) contain
+/// this event id?
+fn index_contains(env: &Env, index: &Symbol, wallet: &Address, event_id: u32) -> bool {
+    let list: Option<Vec<u32>> = env
+        .storage()
+        .persistent()
+        .get(&(index.clone(), wallet.clone()));
+    if let Some(list) = list {
+        for id in list.iter() {
+            if id == event_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The settlement participant gate (single source of truth for `settle`
+/// and the `is_settlement_eligible` read): a wallet may trigger settlement
+/// of an event when the contract's authoritative records show it actually
+/// participated in THAT event -
+///   - it holds a reservation record for the event (any state: active,
+///     checked-in, refunded or forfeited), or
+///   - it once held a spot and transferred it away (the transferred log),
+/// and, strictly as a never-lock-funds fallback, the organizer of an event
+/// that nobody ever reserved (no guest deposits exist there; `locked ==
+/// false` is exactly "no reservation was ever made", and the only possible
+/// outcome is the organizer's own bond going back to the organizer).
+fn is_settlement_participant(env: &Env, event_id: u32, wallet: &Address, ev: &Event) -> bool {
+    get_reservation(env, event_id, wallet).is_some()
+        || index_contains(env, &TRANSFERRED, wallet, event_id)
+        || (wallet == &ev.organizer && !ev.locked)
 }
 
 /// Active holders in first-acquisition order — the outstanding deposit

@@ -14,7 +14,7 @@ import { CountdownTimer } from "@/components/app/CountdownTimer";
 import { StatCard } from "@/components/app/StatCard";
 import { EventStatusBadge } from "@/components/ui/StatusBadge";
 import { useApp } from "@/lib/wallet/WalletProvider";
-import { useEvent, useEventQR } from "@/hooks/useEvents";
+import { useEvent, useEventQR, useSettlementEligible } from "@/hooks/useEvents";
 import {
   useActivateCheckIn,
   useCancelEvent,
@@ -53,6 +53,12 @@ export function ManageEventPage() {
   const cancel = useCancelEvent();
   const settle = useSettleEvent();
   const update = useUpdateEvent();
+
+  /* May the connected organizer trigger settlement? The contract's
+     participant gate decides: a reservation record (the organizer joined
+     their own event) or - with no guest funds at stake - an event nobody
+     ever reserved. */
+  const settlementEligibility = useSettlementEligible(id);
 
   /* Transaction outcomes carry precise copy: a pending or silent wallet
      is NOT a failure (the tx may still land) - the toast tone says so. */
@@ -257,23 +263,35 @@ export function ManageEventPage() {
             <p className="text-sm font-semibold text-warning-strong">
               This event has ended but is not settled yet.
             </p>
-            <p className="mt-1 text-[13px] leading-relaxed text-warning-strong/90">
-              Settlement pays out refunds, forfeits and the bond. Anyone can
-              trigger it; you do not have to wait for a guest.
-            </p>
-            <Button
-              className="mt-3"
-              loading={settle.isPending}
-              onClick={() =>
-                settle.mutate(id, {
-                  onSuccess: () =>
-                    toast({ tone: "success", title: "Event settled", description: "All payouts are done." }),
-                  onError: notifyError,
-                })
-              }
-            >
-              Settle now
-            </Button>
+            {settlementEligibility.data === true ? (
+              <>
+                <p className="mt-1 text-[13px] leading-relaxed text-warning-strong/90">
+                  Settlement pays out refunds, forfeits and the bond. The
+                  contract's records make you eligible to settle this event, so
+                  you can trigger it yourself - no guest has to.
+                </p>
+                <Button
+                  className="mt-3"
+                  loading={settle.isPending}
+                  onClick={() =>
+                    settle.mutate(id, {
+                      onSuccess: () =>
+                        toast({ tone: "success", title: "Event settled", description: "All payouts are done." }),
+                      onError: notifyError,
+                    })
+                  }
+                >
+                  Settle now
+                </Button>
+              </>
+            ) : (
+              <p className="mt-1 text-[13px] leading-relaxed text-warning-strong/90">
+                Settlement pays out refunds, forfeits and the bond. Only a
+                participant can trigger it - a wallet that reserved a spot
+                for this event. Any of your guests can do it from the event
+                page.
+              </p>
+            )}
           </div>
         )}
 

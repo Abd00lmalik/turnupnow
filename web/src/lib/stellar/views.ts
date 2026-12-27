@@ -427,6 +427,26 @@ export async function fetchIncomingOfferLive(
   return typeof native === "string" && native ? native : null;
 }
 
+/**
+ * May this wallet trigger `settle` on this event (the participant gate,
+ * straight from the contract's `is_settlement_eligible` view)? True for
+ * wallets with an on-chain participation record for the event - a current
+ * or past reservation, or an accepted-transfer history entry - and for
+ * the organizer of an event nobody ever reserved. The time window itself
+ * is enforced by `settle`, not by this read.
+ */
+export async function fetchSettlementEligibleLive(
+  eventId: number,
+  wallet: string,
+): Promise<boolean> {
+  const addr = safeAddr(wallet);
+  const native = await readContractBounded("is_settlement_eligible", [
+    scU32(eventId),
+    scAddress(addr),
+  ]);
+  return native === true;
+}
+
 /** The event QR payload - straight from the contract's public get_event_qr. */
 export async function fetchEventQRLive(eventId: number): Promise<string> {
   const native = await readContractBounded("get_event_qr", [scU32(eventId)]);

@@ -53,7 +53,7 @@ export function classifyEvent(event: EventInfo, nowSec: number): EventClassifica
   }
   if (ended) {
     /* Past the end time but not yet Settled/Cancelled on-chain: awaiting
-       the permissionless Settle transaction. */
+       the participant-triggered Settle transaction. */
     return { category: "ended", availability: "closed", settlement: "awaiting" };
   }
 

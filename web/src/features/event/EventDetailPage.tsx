@@ -13,7 +13,7 @@ import { EventStatusBadge, ReservationStatusBadge } from "@/components/ui/Status
 import { CountdownTimer } from "@/components/app/CountdownTimer";
 import { useApp } from "@/lib/wallet/WalletProvider";
 import { useConnectWallet } from "@/components/app/ConnectWallet";
-import { useEvent, useMySpots } from "@/hooks/useEvents";
+import { useEvent, useMySpots, useSettlementEligible } from "@/hooks/useEvents";
 import {
   useAcceptTransfer,
   useOfferTransfer,
@@ -73,6 +73,10 @@ export function EventDetailPage() {
 
   /* Another holder may have offered their spot to this wallet. */
   const incomingOffer = useIncomingOffer(id);
+
+  /* May the connected wallet trigger settlement (the contract's
+     participant gate)? Undefined while unreadable or unconnected. */
+  const settlementEligibility = useSettlementEligible(id);
 
   /* Transaction outcomes carry precise copy: a pending or silent wallet
      is NOT a failure (the tx may still land) - the toast tone says so. */
@@ -148,14 +152,17 @@ export function EventDetailPage() {
   const canReserve =
     event.status === EventStatus.Open && !isFull && !cutoffPassed && !myReservation;
   const checkInLive = event.status === EventStatus.CheckInActive;
-  /* Opportunistic settlement (permissionless on-chain): once the event
-     has ended anyone holding the page may submit the settle transaction -
-     the organizer never needs to remember, and no guest funds wait on
-     them. The card shows for every connected wallet, organizer or not. */
+  /* Participant-triggered settlement: once the event has ended, any
+     wallet with an on-chain participation record for THIS event -
+     current holder, checked-in guest or a wallet that transferred its
+     spot away - may submit the settle transaction. The contract's own
+     eligibility view decides who sees the card; unrelated visitors do
+     not, and no guest funds ever wait on the organizer. */
   const settleEligible =
     nowSec >= event.endTime &&
     (event.status === EventStatus.Open ||
       event.status === EventStatus.CheckInActive);
+  const canSettle = settleEligible && (settlementEligibility.data ?? false);
 
   return (
     <div className="mx-auto max-w-2xl space-y-5">
@@ -459,8 +466,8 @@ export function EventDetailPage() {
         )}
       </Card>
 
-      {/* ---- ended but unsettled: permissionless settlement ---- */}
-      {settleEligible && (
+      {/* ---- ended but unsettled: participant-triggered settlement ---- */}
+      {canSettle && (
         <Card className="space-y-3 border-warning/50 p-5">
           <h2 className="font-display text-base font-bold text-ink">
             This event has ended
@@ -468,32 +475,27 @@ export function EventDetailPage() {
           <p className="text-[13px] leading-relaxed text-ink-muted">
             Settlement distributes the deposits and the bond according to the
             on-chain outcome rules (organizer no-show refunds everyone and
-            splits the bond among holders; no-shows pay their policy). It is
-            permissionless - any wallet may submit it, not just the
-            organizer's.
+            splits the bond among holders; no-shows pay their policy).{" "}
+            {myReservation
+              ? "You reserved a spot for this event, so you can submit the settlement transaction - no need to wait for anyone."
+              : "The contract recognizes your participation in this event, so you can submit the settlement transaction - no need to wait for anyone."}
           </p>
-          {wallet.address ? (
-            <Button
-              loading={settle.isPending}
-              onClick={() =>
-                settle.mutate(id, {
-                  onSuccess: () =>
-                    toast({
-                      tone: "success",
-                      title: "Event settled",
-                      description: "All payouts completed on-chain.",
-                    }),
-                  onError: notifyError,
-                })
-              }
-            >
-              Settle this event now
-            </Button>
-          ) : (
-            <p className="text-[13px] font-semibold text-ink">
-              Connect a wallet to submit the settlement transaction.
-            </p>
-          )}
+          <Button
+            loading={settle.isPending}
+            onClick={() =>
+              settle.mutate(id, {
+                onSuccess: () =>
+                  toast({
+                    tone: "success",
+                    title: "Event settled",
+                    description: "All payouts completed on-chain.",
+                  }),
+                onError: notifyError,
+              })
+            }
+          >
+            Settle this event now
+          </Button>
         </Card>
       )}
 

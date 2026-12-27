@@ -7,7 +7,8 @@
 //! Stellar-specific rules: SAC-token escrow, the event check-in QR
 //! (organizer-managed secret, guest-scanned — exactly as in the
 //! predecessor), instant check-in refunds, secret rotation and
-//! permissionless settlement.
+//! participant-gated settlement (any reservation holder, checked-in guest
+//! or past transferor may settle an ended event; nobody else).
 //!
 //! `mock_all_auths` covers the Soroban authorization framework
 //! (envelope signatures); every organizer-only function is additionally
@@ -466,7 +467,7 @@ fn rotate_secret_invalidates_qr_and_guards() {
 
     // Rotation is impossible on terminal events.
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id);
+    ctx.client.settle(&ctx.g1, &id); // a participant settles
     assert_eq!(
         ctx.client
             .try_rotate_checkin_secret(&ctx.organizer, &id, &SString::from_str(&env, SECRET)),
@@ -641,10 +642,10 @@ fn settle_organizer_failed_refunds_and_bond_to_holders() {
         Err(Ok(Error::SettleTooEarly))
     );
 
-    // Check-in never activated -> organizer failure. Permissionless: the
-    // outsider settles.
+    // Check-in never activated -> organizer failure. Participant-gated:
+    // g1 (a holder) settles; the payout rules are unchanged by the caller.
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id);
+    ctx.client.settle(&ctx.g1, &id);
 
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before + 2);
     assert_eq!(ctx.token.balance(&ctx.g2), g2_before + 1);
@@ -675,7 +676,7 @@ fn settle_zero_attendance_refunds_all() {
 
     // Nobody checks in.
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.g2, &id);
+    ctx.client.settle(&ctx.g1, &id); // settled by the (only) participant
 
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
     // Zero attendance: bond returns to the organizer.
@@ -711,7 +712,7 @@ fn settle_no_shows_distribute_by_policy_with_remainder() {
     // g3 no-shows: forfeits DEPOSIT=7, split among 2 attendees:
     // per=3, remainder=1 to the earliest (g1 checked in first).
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id);
+    ctx.client.settle(&ctx.g3, &id); // settled by the no-show (still a participant)
 
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before + 4);
     assert_eq!(ctx.token.balance(&ctx.g2), g2_before + 3);
@@ -739,7 +740,7 @@ fn settle_policy_beneficiary_and_organizer() {
     ctx.client.activate_checkin(&ctx.organizer, &id);
     check_in_ok(&ctx, &id, &ctx.g1); // refunded instantly
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.g2, &id);
+    ctx.client.settle(&ctx.g1, &id); // participant settles
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
     assert_eq!(ctx.token.balance(&ctx.outsider), ben_before);
 
@@ -755,8 +756,199 @@ fn settle_policy_beneficiary_and_organizer() {
     check_in_ok(&ctx, &id2, &ctx.g1);
     let org_before2 = ctx.token.balance(&ctx.organizer);
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id2);
+    ctx.client.settle(&ctx.g2, &id2); // participant settles
     assert_eq!(ctx.token.balance(&ctx.organizer), org_before2 + DEPOSIT);
+}
+
+// ---------------------------------------------------------------------------
+// Participant-gated settlement
+// ---------------------------------------------------------------------------
+
+/// Only wallets with an on-chain participation record for the event may
+/// settle it. Unrelated wallets AND the organizer (without a reservation of
+/// their own) are rejected with SettlementCallerIneligible and nothing
+/// moves; a participant's settle runs the unchanged payout rules; a second
+/// settle by another participant is terminal and distributes nothing twice.
+#[test]
+fn settle_is_participant_gated() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    reserve_ok(&ctx, &ctx.g1, &id);
+    reserve_ok(&ctx, &ctx.g2, &id);
+
+    set_time(ctx.env, END + 1);
+
+    // The eligibility read mirrors the gate inside settle exactly.
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.g1));
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.g2));
+    assert!(!ctx.client.is_settlement_eligible(&id, &ctx.outsider));
+    assert!(!ctx.client.is_settlement_eligible(&id, &ctx.organizer));
+    assert!(!ctx.client.is_settlement_eligible(&999, &ctx.g1)); // unknown event
+
+    // Unrelated wallets and the reservation-less organizer cannot settle,
+    // and no funds move on the rejected attempts.
+    let g1_before = ctx.token.balance(&ctx.g1);
+    let g2_before = ctx.token.balance(&ctx.g2);
+    let org_before = ctx.token.balance(&ctx.organizer);
+    let contract_before = ctx.token.balance(&ctx.contract_id);
+    assert_eq!(
+        ctx.client.try_settle(&ctx.outsider, &id),
+        Err(Ok(Error::SettlementCallerIneligible))
+    );
+    assert_eq!(
+        ctx.client.try_settle(&ctx.organizer, &id),
+        Err(Ok(Error::SettlementCallerIneligible))
+    );
+    assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
+    assert_eq!(ctx.token.balance(&ctx.g2), g2_before);
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), contract_before);
+
+    // Any participant may settle; the caller influences nothing (g2
+    // settles, yet the earliest holder g1 still receives the bond
+    // remainder per the unchanged first-acquisition rule).
+    ctx.client.settle(&ctx.g2, &id);
+    assert_eq!(ctx.token.balance(&ctx.g1), g1_before + DEPOSIT + 2);
+    assert_eq!(ctx.token.balance(&ctx.g2), g2_before + DEPOSIT + 1);
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 0);
+
+    // Settled events are terminal for every wallet: nothing double-pays.
+    assert_eq!(
+        ctx.client.try_settle(&ctx.g1, &id),
+        Err(Ok(Error::AlreadyTerminal))
+    );
+    assert_eq!(
+        ctx.client.try_settle(&ctx.outsider, &id),
+        Err(Ok(Error::AlreadyTerminal))
+    );
+    assert_eq!(ctx.token.balance(&ctx.g1), g1_before + DEPOSIT + 2);
+    assert_eq!(ctx.token.balance(&ctx.g2), g2_before + DEPOSIT + 1);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 0);
+}
+
+/// A wallet that gave its spot away through an accepted transfer is still
+/// a participant of record and may trigger settlement. Triggering is all
+/// it can do: the transferor receives nothing (its funds left with the
+/// transfer), while the current holder gets every payout the rules owe.
+#[test]
+fn settle_by_previous_transferor() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    // g1 reserves, then hands the spot to g2 through an accepted transfer.
+    reserve_ok(&ctx, &ctx.g1, &id);
+    ctx.client.offer_transfer(&ctx.g1, &id, &ctx.g2);
+    ctx.client.accept_transfer(&ctx.g2, &id);
+
+    // g1 holds nothing for this event anymore, but the contract's
+    // participation records (the transferred log) keep its eligibility.
+    assert_eq!(ctx.client.get_reservation(&id, &ctx.g1).state, 0);
+    assert!(ctx.client.events_transferred(&ctx.g1).contains(&id));
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.g1));
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.g2));
+    assert!(!ctx.client.is_settlement_eligible(&id, &ctx.g3));
+
+    set_time(ctx.env, END + 1);
+    let g1_before = ctx.token.balance(&ctx.g1);
+    let g2_before = ctx.token.balance(&ctx.g2);
+    let org_before = ctx.token.balance(&ctx.organizer);
+
+    // g1 (which transferred its spot away) settles.
+    ctx.client.settle(&ctx.g1, &id);
+
+    assert_eq!(ctx.token.balance(&ctx.g1), g1_before); // trigger only
+    assert_eq!(ctx.token.balance(&ctx.g2), g2_before + DEPOSIT + BOND);
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before);
+    assert_eq!(ctx.client.get_event(&id).outcome, OUTCOME_ORGANIZER_FAILED);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 0);
+}
+
+/// The organizer may settle when - and only when - they are also an
+/// eligible participant. Here they hold a reservation in their own event,
+/// so they settle it and the normal completed-event payout rules run.
+#[test]
+fn organizer_participant_can_settle() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    // The organizer joins their own event as a guest; g1 no-shows.
+    reserve_ok(&ctx, &ctx.organizer, &id);
+    reserve_ok(&ctx, &ctx.g1, &id);
+    set_time(ctx.env, CHECKIN_OPEN);
+    ctx.client.activate_checkin(&ctx.organizer, &id);
+    check_in_ok(&ctx, &id, &ctx.organizer);
+
+    // Eligibility comes from the reservation record, not organizer status.
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.organizer));
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.g1));
+    assert!(!ctx.client.is_settlement_eligible(&id, &ctx.g2));
+
+    set_time(ctx.env, END + 1);
+    let org_before = ctx.token.balance(&ctx.organizer);
+    let g1_before = ctx.token.balance(&ctx.g1);
+
+    ctx.client.settle(&ctx.organizer, &id);
+
+    // g1 no-showed: its forfeited deposit (POLICY_ATTENDEES) goes to the
+    // only attendee - the organizer; the bond returns to the organizer.
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before + DEPOSIT + BOND);
+    assert_eq!(ctx.token.balance(&ctx.g1), g1_before);
+    let view = ctx.client.get_event(&id);
+    assert_eq!(view.status, STATUS_SETTLED);
+    assert_eq!(view.outcome, OUTCOME_COMPLETED);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 0);
+}
+
+/// An event nobody ever reserved has no participant to settle it. The
+/// organizer - the only wallet with anything at stake, their own bond -
+/// may settle it and recover the bond; nobody else may. Without this
+/// strictly-necessary fallback the bond would be locked forever once the
+/// cancel window passed (guest funds never exist on such an event).
+#[test]
+fn settle_never_reserved_event_returns_bond_to_organizer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = create_default_event(&ctx, &ctx.organizer, 5);
+
+    // No reservations at all: only the organizer is eligible (bond
+    // recovery); every other wallet is rejected.
+    assert!(!ctx.client.is_settlement_eligible(&id, &ctx.g1));
+    assert!(!ctx.client.is_settlement_eligible(&id, &ctx.outsider));
+    assert!(ctx.client.is_settlement_eligible(&id, &ctx.organizer));
+
+    set_time(ctx.env, END + 1);
+    let org_before = ctx.token.balance(&ctx.organizer);
+    let contract_before = ctx.token.balance(&ctx.contract_id);
+
+    assert_eq!(
+        ctx.client.try_settle(&ctx.outsider, &id),
+        Err(Ok(Error::SettlementCallerIneligible))
+    );
+    assert_eq!(
+        ctx.client.try_settle(&ctx.g1, &id),
+        Err(Ok(Error::SettlementCallerIneligible))
+    );
+    assert_eq!(ctx.token.balance(&ctx.contract_id), contract_before);
+
+    ctx.client.settle(&ctx.organizer, &id);
+
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before + BOND);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 0);
+    let view = ctx.client.get_event(&id);
+    assert_eq!(view.status, STATUS_SETTLED);
+    assert_eq!(view.outcome, OUTCOME_ORGANIZER_FAILED);
+
+    // Idempotent: the recovered bond is not paid twice.
+    assert_eq!(
+        ctx.client.try_settle(&ctx.organizer, &id),
+        Err(Ok(Error::AlreadyTerminal))
+    );
+    assert_eq!(ctx.token.balance(&ctx.organizer), org_before + BOND);
 }
 
 // ---------------------------------------------------------------------------
@@ -967,7 +1159,9 @@ fn update_event_blocked_after_lifecycle_advances() {
 
     let id3 = create_default_event(&ctx, &ctx.organizer, 5);
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id3);
+    // Nobody ever reserved id3: the organizer is the only eligible settler
+    // (the never-lock-funds fallback returns their own bond).
+    ctx.client.settle(&ctx.organizer, &id3);
     assert_eq!(
         ctx.client.try_update_event(
             &ctx.organizer, &id3, &name, &desc, &loc, &online,
@@ -1050,11 +1244,13 @@ fn transfer_then_reserve_shows_exactly_one_active_spot_per_wallet() {
 
     // Settlement pays every holder exactly what they are owed: deposits
     // back to both, bond split in first-acquisition order [g2, g1].
+    // g1 is a participant (it transferred its first spot away, then
+    // reserved a new one), so the participant gate accepts it.
     let g1_before = ctx.token.balance(&ctx.g1);
     let g2_before = ctx.token.balance(&ctx.g2);
     let org_before = ctx.token.balance(&ctx.organizer);
     set_time(ctx.env, END + 1);
-    ctx.client.settle(&ctx.outsider, &id); // permissionless
+    ctx.client.settle(&ctx.g1, &id); // participant-gated
     assert_eq!(ctx.token.balance(&ctx.g1), g1_before + DEPOSIT + 1);
     assert_eq!(ctx.token.balance(&ctx.g2), g2_before + DEPOSIT + 2);
     assert_eq!(ctx.token.balance(&ctx.organizer), org_before);
