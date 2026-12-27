@@ -5,7 +5,7 @@
  * change in the contract, this file must change with them.
  */
 
-/** Event lifecycle status (mirrors the Gno.land predecessor's Event.Status). */
+/** Event lifecycle status (mirrors the contract's Event.Status). */
 export const EventStatus = {
   None: 0,
   Open: 1,
@@ -56,6 +56,5 @@ export const STROOPS_PER_UNIT: Record<AssetCode, number> = {
 };
 
 /** The event QR payload format issued by the contract's get_event_qr view:
- * turnup://checkin/<eventID>/<secret> - identical to the Gno.land
- * predecessor's GetEventQR. */
+ * turnup://checkin/<eventID>/<secret>. */
 export const QR_PAYLOAD_PREFIX = "turnup://checkin/";

@@ -214,8 +214,7 @@ export async function freighterPollAccount(): Promise<FreighterAccountSummary | 
 /**
  * Subscribe to account changes while connected. The freighter-api client
  * exposes no push events; the WalletProvider's poll interval is the
- * backstop, so these are no-op unsubscribers by design (the original
- * wallet adapter of the Gno.land predecessor followed the same contract when events were unavailable).
+ * backstop, so these are no-op unsubscribers by design.
  */
 export function freighterOnAccountChanged(_cb: (address: string) => void): () => void {
   return () => {};

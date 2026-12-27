@@ -29,6 +29,9 @@ const ProfilePage = lazy(() =>
 const ScanPage = lazy(() =>
   import("@/features/scan/ScanPage").then((m) => ({ default: m.ScanPage })),
 );
+const RoadmapPage = lazy(() =>
+  import("@/features/roadmap/RoadmapPage").then((m) => ({ default: m.RoadmapPage })),
+);
 const CreateEventPage = lazy(() =>
   import("@/features/create/CreateEventPage").then((m) => ({ default: m.CreateEventPage })),
 );
@@ -52,6 +55,7 @@ function RouteFallback() {
  *
  * `/`            landing page (static import - first paint)
  * `/design`      living style guide (internal QA)
+ * `/roadmap`     the illustrated product roadmap (public)
  * `/app/*`       application shell (code-split with all app pages)
  */
 export function App() {
@@ -64,6 +68,7 @@ export function App() {
           <Routes>
             <Route path="/" element={<LandingPage />} />
             <Route path="/design" element={<DesignSystemPage />} />
+            <Route path="/roadmap" element={<RoadmapPage />} />
 
             <Route path="/app" element={<AppShell />}>
               <Route index element={<Navigate to="/app/home" replace />} />

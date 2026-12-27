@@ -3,7 +3,7 @@
 # TurnUp — Testnet full-lifecycle smoke test.
 #
 # Drives the REAL deployed contract through the complete product flow
-# (the original Gno.land journey, guest-scanned event QR):
+# (the original product journey, guest-scanned event QR):
 #   create (bond escrow + check-in secret) -> get_event_qr
 #   -> reserve x2 -> activate check-in -> wrong-secret rejected
 #   -> check-in by secret (instant refund) -> replay rejected

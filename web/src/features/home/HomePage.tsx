@@ -314,9 +314,9 @@ export function HomePage() {
             How the deposit works
           </h2>
           <p className="mt-1 text-sm leading-relaxed text-ink-muted">
-            Reserve → your GNOT is locked on-chain. Show up and scan the event
-            QR → it returns in the same transaction. Miss it → it goes to the
-            event's no-show policy.
+            Reserve → your XLM or USDC deposit is locked on-chain. Show up
+            and scan the event QR → it returns in the same transaction.
+            Miss it → it goes to the event's no-show policy.
           </p>
         </div>
       </Card>

@@ -5,7 +5,7 @@ import type { EventInfo } from "@/lib/types";
  * Event discovery categories.
  *
  * The classification mirrors the contract's own lifecycle
- * (r/turnup/types.gno) - the frontend never invents states:
+ * (contracts/turnup/src/lib.rs) - the frontend never invents states:
  *
  *  - open:      contract Status == Open and the end time not reached.
  *               Availability refines it per event: "accepting" (cutoff in

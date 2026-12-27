@@ -3,8 +3,7 @@ import { QR_PAYLOAD_PREFIX } from "@/lib/stellar/constants";
 /**
  * QR payload parsing - the contract-issued format is
  * `turnup://checkin/<eventID>/<secret>` (see get_event_qr). Shared by the
- * scanner and any manual entry field. Identical to the Gno.land
- * predecessor's format.
+ * scanner and any manual entry field.
  */
 
 export interface CheckInPayload {

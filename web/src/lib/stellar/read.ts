@@ -61,7 +61,7 @@ export async function latestLedger(): Promise<number> {
 }
 
 /** Bounded read: rejects after `timeoutMs` so a stalled RPC can never
- *  freeze the UI (the same integrity rule the Gno read layer enforced). */
+ *  freeze the UI. */
 export async function readContractBounded<T = unknown>(
   method: string,
   args: xdr.ScVal[] = [],

@@ -1,7 +1,7 @@
 /**
- * Live read layer - the Stellar replacement for the Gno read layer, keeping
- * the EXACT function signatures the original frontend consumes (hooks and
- * components are unchanged; only this implementation moved to Soroban RPC).
+ * Live read layer - keeps the EXACT function signatures the frontend
+ * consumes (hooks and components are unchanged; everything is backed by
+ * Soroban RPC).
  *
  * Every read goes through the contract's public, read-only views:
  * event_count + list_events for discovery, get_event for event display data,

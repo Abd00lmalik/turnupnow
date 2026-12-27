@@ -1,8 +1,7 @@
 /**
  * Live transaction layer - maps every UI action to its contract entry
- * point with arguments exactly as `contracts/turnup` declares them. This
- * is the Stellar replacement for the Gno.land predecessor's realm-call
- * layer, keeping the same public shapes the hooks consume (TxResult +
+ * point with arguments exactly as `contracts/turnup` declares them,
+ * keeping the same public shapes the hooks consume (TxResult +
  * per-action builders + generateCheckInSecret).
  *
  * No financial rules are computed here; amounts come from contract reads
@@ -44,12 +43,11 @@ import {
   WalletSilentError,
 } from "@/lib/wallet/freighter";
 
-/** One contract invocation, as the app builds it. Mirrors the Gno.land
- *  predecessor's RealmCall: target function, argument list. Escrowed
- *  funds (deposit or
- *  bond) are pulled by the contract itself via a nested SAC transfer covered
- *  by the user's single signature — no allowance operation is needed because
- *  the Soroban RPC simulates one operation per transaction. */
+/** One contract invocation, as the app builds it: target function,
+ *  argument list. Escrowed funds (deposit or bond) are pulled by the
+ *  contract itself via a nested SAC transfer covered by the user's single
+ *  signature — no allowance operation is needed because the Soroban RPC
+ *  simulates one operation per transaction. */
 export interface ContractCall {
   /** Contract function name. */
   func: string;

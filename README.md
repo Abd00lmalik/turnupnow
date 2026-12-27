@@ -1,4 +1,4 @@
-# TurnUp — deposit-backed events on Stellar
+# TurnUp — deposit-backed event reservations on Stellar
 
 > Guests stake **XLM or USDC**, show up, and get their deposit back the moment they check in. No-shows fund the event. Everything is enforced by a Soroban smart contract on Stellar — never by this website.
 
@@ -11,18 +11,43 @@
 
 ---
 
+## What is TurnUp?
+
+TurnUp is an **event reservation platform built on Stellar** that uses refundable on-chain deposits to encourage attendance and provide transparent no-show handling.
+
+- **Organizers create events** — deposit amount, capacity, schedule and a no-show policy, all locked at creation.
+- **Attendees reserve spots by locking a refundable deposit** — real XLM or USDC, escrowed by the Soroban smart contract in a single wallet approval.
+- **Attendees get their deposit back when they check in** — the refund executes in the same transaction as the check-in.
+- **Check-in is validated by the event's QR system** — one shared event QR at the venue, whose secret the contract verifies on-chain.
+- **No-shows are handled according to the event's configured policy** — forfeited deposits go to the attendees, the organizer or a beneficiary, exactly as chosen at creation.
+
+The money and the rules both live on-chain: the website is only a window. The contract has no admin keys, no upgrade path and no custody of anything beyond the escrow it must enforce.
+
+**Honest positioning:** TurnUp is **not yet a conventional ticket-selling platform**. Today it takes *refundable reservation deposits*, not ticket payments — there are no paid ticket tiers, discount codes or waitlists in the shipped product. Ticketing is the first milestone of the [product roadmap](#roadmap).
+
 ## The problem
 
 Event RSVPs are cheap to break. "Free" tickets have a **no-show rate of 30–50%**: hosts overbook, venues pay for empty seats, and the people who *did* intend to come often can't get in. Meanwhile every centralized RSVP platform keeps both the money and the authority — it decides who gets refunds, holds the deposits, and can disappear with both.
 
-TurnUp is the radical-but-simple fix pioneered by its Gno.land predecessor, rebuilt natively for **Stellar** with real money rails — **carrying the original frontend over bit-for-bit** (pages, components, styling, branding) and swapping only the blockchain layer:
+TurnUp is the radical-but-simple fix, rebuilt natively for **Stellar** with real money rails:
 
 1. **A reservation costs a deposit** — real XLM or USDC, escrowed by a smart contract.
 2. **Showing up is instantly rewarded** — checking in refunds the deposit *in the same transaction*.
 3. **Not showing up has a price** — the no-show's deposit goes to the attendees, the organizer, or a beneficiary, exactly as chosen at event creation.
 4. **Nobody can hold the money hostage** — settlement is triggered by any wallet that reserved a spot for the event, and every protection (capacity, one-ticket-per-wallet, organizer failure, zero attendance, refunds) lives on-chain, not in the UI.
 
-## How it works (the product)
+## How it works
+
+The actual user journey, end to end:
+
+1. **An organizer creates an event.** They pick the deposit (XLM or USDC), capacity, schedule, and the no-show policy — and lock an organizer **bond** as their own skin in the game.
+2. **An attendee reserves a spot and locks the required deposit.** One wallet approval: the contract escrows the deposit in a single signed operation. No allowance, no approve step.
+3. **The attendee attends the event.**
+4. **The event QR system validates their check-in.** The organizer displays the event's QR at the venue; the guest scans it (or pastes its payload) and the contract verifies the event's secret on-chain.
+5. **The deposit is returned according to the smart contract's rules.** The refund happens *in the same transaction* as the check-in — no claims, no forms, no waiting. Replays are impossible.
+6. **No-shows are handled according to the event's configured policy.** After the event ends, settlement — triggerable by any participant — pays out forfeited deposits and returns the bond.
+
+### At a glance
 
 | Step | Guest | Organizer |
 | --- | --- | --- |
@@ -44,30 +69,44 @@ TurnUp is the radical-but-simple fix pioneered by its Gno.land predecessor, rebu
 - **Organizer-failure protection** — no check-in activation by end time ⇒ every deposit refunded + bond split among holders.
 - **Zero-attendance protection** — check-in activated but nobody scanned ⇒ all deposits refunded, policy overridden.
 - **Instant check-in refund, anti-replay** — a reservation can be checked in exactly once; a stale or forged QR reverts.
-- **Event check-in QR** — the organizer sets a high-entropy check-in secret at creation and may rotate it while the event is live; the contract's public `get_event_qr` view issues `turnup://checkin/<eventID>/<secret>`, guests scan it at the venue, and `check_in` verifies the secret on-chain — the original TurnUp QR model, unchanged.
+- **Event check-in QR** — the organizer sets a high-entropy check-in secret at creation and may rotate it while the event is live; the contract's public `get_event_qr` view issues `turnup://checkin/<eventID>/<secret>`, guests scan it at the venue, and `check_in` verifies the secret on-chain.
 
-### One-time event editing (new)
+## Current features
 
-Creating an event no longer freezes the schedule forever: the organizer has **exactly one** update (`update_event`) they can spend while the event is still open — even after reservations exist — covering the name, description, location, online details and **all four schedule timestamps** (event time, reservation cutoff, check-in opening, end time) in a single operation. Financial commitments (deposit, capacity, policy, bond, asset) are immutable by construction. The allowance is enforced by the contract (`edit_used`; a second attempt reverts with `EditAlreadyUsed` #37), surfaced in the UI ("1 edit remaining" → "Edit used"), and the edit publishes a contract event so the frontend refreshes immediately.
+Only functionality that exists and works in this repository is listed here — and everything below is covered by the test suites in [Testing](#testing).
 
-### Spot transfers with authoritative ownership (fixed)
+- **On-chain event creation and reservations** — `create_event` / `reserve` with capacity, one-per-wallet and cutoff enforced on-chain; deposits and bonds pulled via a nested SAC `transfer` inside the same invocation.
+- **Refundable deposits in XLM and USDC** — both supported Stellar assets, decimals read live from each token contract; nothing hardcoded.
+- **QR-based event check-in** — shared event QR issued by `get_event_qr`, on-chain secret verification, instant same-transaction refund, replay rejection, and organizer rotation of the secret (`rotate_checkin_secret`).
+- **Universal scanner validation** — every scanned code is checked against the chain before submission (event state, reservation ownership including transferred spots, check-in window, secret freshness), each outcome with its own copy; only an all-green verdict reaches "Check in now".
+- **Spot transfers with authoritative ownership** — offer / accept / revoke; an accepted transfer moves the reservation to the receiver irrevocably and removes the previous holder's active-spot entry atomically.
+- **One-time event editing** — the organizer has exactly one `update_event` (name, description, location and all four schedule timestamps) while the event is open; financial fields are immutable forever. A second attempt reverts with `EditAlreadyUsed` (#37).
+- **Participant-triggered settlement** — once the event has ended, any wallet with a reservation record or accepted-transfer history may call `settle`; no keeper, cron or external service. Idempotent, caller cannot influence payouts.
+- **No-show handling and organizer protections** — the three policies above plus bond distribution, organizer-failure and zero-attendance paths, all deterministic.
+- **Wallet layer** — Freighter via the official `@stellar/freighter-api` client: extension detection, explicit access request, live network validation, honest states for *not installed / rejected / no account / wrong network*, and a Fund-with-Friendbot helper on Testnet.
+- **Attendee and organizer experiences** — Home, Explore, My Spots, Dashboard, Create, Event detail, Manage, Scan and Profile pages, plus a living design system page.
 
-Transferring a spot used to leave a stale entry in the previous holder's index, so reserving again made "My Spots" render one reservation as two active spots. The contract now rewrites the bookkeeping atomically at acceptance: the reservation record **moves to the receiver**, the previous holder's index entry is **removed** (they are free to reserve again), and the transfer is recorded in a separate `events_transferred` log that My Spots shows as a distinct history section — never as an active spot. Exactly one wallet owns a reservation at any time, and the previous holder permanently loses the ability to check in or transfer that spot. Covered by the exact reproduction test (`transfer_then_reserve_shows_exactly_one_active_spot_per_wallet`) and verified on Testnet.
+## Roadmap
 
-### Universal QR validation (new)
+TurnUp starts from the reservation model above and grows into a more complete event management and ticketing platform. The full illustrated journey lives on the **[product roadmap page](https://turnupnow.vercel.app/roadmap)** (or run the app locally and open `/roadmap`). Summary of the milestones and their current statuses:
 
-The scanner never blindly submits a check-in. Every scanned code is verified against the chain first: which event, its state (cancelled/settled/ended), the connected wallet's reservation ownership (including transferred-away spots), whether check-in has been opened, and whether the secret is current. Each outcome gets its own copy — "This QR code belongs to an event you haven't reserved a spot for.", "You have a reservation for this event, but check-in is not open yet." (with the scheduled time), "You transferred your reservation … Only the current owner can check in.", "This QR code is out of date" — and only an all-green verdict reaches a "Check in now" confirmation. The QR is never trusted as proof: the contract re-verifies every guard on-chain.
+| Milestone | What it adds | Status |
+| --- | --- | --- |
+| **The foundation** | On-chain creation & reservations, refundable XLM/USDC deposits, QR check-in, no-show handling and settlement, attendee + organizer apps | **Available** — live on Stellar Testnet |
+| **1 · Ticketing arrives** | Free and paid tickets, categories (Early Bird / Regular / VIP), quantity limits, sales windows, purchase records — deposits stay separate from payments | Planned |
+| **2 · Better event management** | Discount codes, waitlists, checkout questions, attendee management, analytics, delegated check-in staff, organizer profiles | Planned |
+| **3 · Discovery and community** | Better discovery and categories, organizer following, coming-soon events, notifications, shareable assets, participation badges | Future vision |
+| **4 · A richer event economy** | Group reservations, split payments, promoter commissions, multi-day passes, add-ons, loyalty rewards, community incentives | Future vision |
+| **5 · Stellar Mainnet** | Security review and independent audit, full testing of deposits/refunds/ticket payments/settlement, mainnet contract deployment, production configuration, monitoring — launch | Planned |
 
-### Participant-triggered settlement (new)
-
-Events settle without the organizer having to remember and without any infrastructure: once the event has ended, **any wallet that reserved a spot for it** — current holder, checked-in guest, or a wallet that transferred its spot away — may call `settle`, and the event page offers a one-click **"Settle this event now"** card to exactly those wallets (the contract's `is_settlement_eligible` read decides; unrelated wallets are rejected with `SettlementCallerIneligible` #39). No keeper, cron or external service exists or is needed; the caller has no custody, no admin rights and no way to alter outcomes. The organizer may settle only an event nobody ever reserved (recovering their own bond — the one strictly-necessary fallback so no funds can lock). Organizer no-show is decided by on-chain state only (check-in never activated): every holder is refunded **and the bond is split among them**, deterministically, with nothing left locked. See [docs/SETTLEMENT.md](docs/SETTLEMENT.md) for the architecture, security model and costs.
+No dates or delivery commitments are attached to any milestone; statuses change only when the code changes.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Browser["User's browser (React + Vite + TypeScript)"]
-        UI["TurnUp app (the original frontend)<br/>Home · Explore · My Spots · Dashboard · Create<br/>Event · Manage · Scan · Profile"]
+        UI["TurnUp app<br/>Home · Explore · My Spots · Dashboard · Create<br/>Event · Manage · Scan · Profile"]
         TX["Transaction lifecycle engine<br/>(build → prepare → wallet → send → poll → confirm)"]
         WAL["Wallet layer<br/>Freighter (official client)"]
         UI --> TX --> WAL
@@ -132,7 +171,7 @@ sequenceDiagram
 
 ### The transaction pipeline (why there are no infinite spinners)
 
-The old Gno.land app's worst production bug was "transaction succeeded on-chain, but the UI spun forever." TurnUp's pipeline is designed so that failure mode cannot exist:
+A classic failure mode of wallet apps is "transaction succeeded on-chain, but the UI spun forever." TurnUp's pipeline is designed so that failure mode cannot exist:
 
 ```mermaid
 stateDiagram-v2
@@ -166,7 +205,7 @@ stateDiagram-v2
 | `settle` | **event participants** | Participant-gated after end time: any wallet with a reservation record or accepted-transfer history for the event (the organizer only for a never-reserved event — bond recovery). Organizer-failure, zero-attendance and no-show paths unchanged; callers cannot influence payouts. |
 | `rotate_checkin_secret` | organizer | Revokes printed/leaked QR codes while the event is live. |
 | `update_event` | organizer | **ONE-TIME** edit: name, description, location and all four schedule timestamps in a single operation, only while the event is open; financial fields are immutable forever. A second attempt reverts with `EditAlreadyUsed` (#37). |
-| Reads: `get_event`, `list_events`, `get_reservation`, `events_by_organizer`, `events_by_holder`, `events_transferred`, `incoming_offer`, `is_settlement_eligible`, `event_count`, `get_event_qr` | anyone | Display-safe views; `get_event_qr` issues the check-in payload `turnup://checkin/<id>/<secret>` (the original product's model: the QR is displayed at the venue and its secret is verified at check-in). |
+| Reads: `get_event`, `list_events`, `get_reservation`, `events_by_organizer`, `events_by_holder`, `events_transferred`, `incoming_offer`, `is_settlement_eligible`, `event_count`, `get_event_qr` | anyone | Display-safe views; `get_event_qr` issues the check-in payload `turnup://checkin/<id>/<secret>` (the QR is displayed at the venue and its secret is verified at check-in). |
 
 **Security posture:** every state change requires `require_auth()` plus explicit identity checks where semantically required; Soroban execution is atomic and sequential per ledger entry so capacity/escrow cannot race; there is no reentrancy surface (synchronous, revert-on-fail calls); accounting uses checked i128 math and deterministic `Vec` ordering for splits; historical reservations permanently block re-reserving; TTLs are extended on every write.
 
@@ -186,7 +225,7 @@ cargo build --target wasm32v1-none --release
 
 ## Wallet (no mocks, no demo balances)
 
-- **Freighter** — the reference Stellar wallet — via the official `@stellar/freighter-api` client, exactly like the original app's single-wallet (Adena) connect dialog: extension detection, explicit `requestAccess`, the site-permission flow, live network validation (`getNetwork`), and signing, with honest states for *not installed / rejected / no account / wrong network* and a clear install link (freighter.app). No fallback wallet of any kind.
+- **Freighter** — the reference Stellar wallet — via the official `@stellar/freighter-api` client: extension detection, explicit `requestAccess`, the site-permission flow, live network validation (`getNetwork`), and signing, with honest states for *not installed / rejected / no account / wrong network* and a clear install link (freighter.app). No fallback wallet of any kind.
 - The native XLM balance is read from Horizon; a wallet with zero XLM shows zero. Deposits are shown in each event's own asset (XLM or USDC) straight from the contract.
 
 ## Deployed contract (Testnet) & verified transactions
@@ -218,13 +257,13 @@ Real transactions from that run, in order (`stellar.expert` links):
 - [`b2b4543a…` — g1 reserves a spot (1 XLM escrowed)](https://stellar.expert/explorer/testnet/tx/b2b4543a6096369627544ed2d7560eaa6c5ec9d4f2124b6105e126641574f427)
 - [`7eb48eba…` — g1 offers the spot to g2](https://stellar.expert/explorer/testnet/tx/7eb48ebafcc9012c67ba7c83ffe4355544ec0b06e4de441b823196d1f24eb97f)
 - [`3c27a7e7…` — g2 accepts: ownership moves, g1's index entry is removed atomically](https://stellar.expert/explorer/testnet/tx/3c27a7e702fed4161d9e605cde62cc8f3be83275aad2b76cfb257e47f0a3d243)
-- [`4682e08b…` — g1 re-reserves a NEW spot in the same event (the exact reported reproduction)](https://stellar.expert/explorer/testnet/tx/4682e08ba58117db6d34e27877cc480cfed883f9e8b63dca68b80ffa3f6c3f4e)
+- [`4682e08b…` — g1 re-reserves a NEW spot in the same event (the exact reported reproduction)](https://stellar.expert/explorer/testnet/tx/4682e08ba58117db6d34e27877cc480cfed883f9e8b63dca68b80ffa3af6c3f4e)
 - [`64549b91…` — g1 reserves on the no-organizer event #4](https://stellar.expert/explorer/testnet/tx/64549b919a57d8c372fc746dbe54b99c69660b5412508e80170fd460df17b617)
 - [`aaaa8634…` — the no-show wallet reserves on event #4 (making it an eligible participant)](https://stellar.expert/explorer/testnet/tx/aaaa8634c04dbeb95857ce67e2bf7c0b9ab52b3782c49a2281c4faa9dbb3a663)
 - [`fa5f13d8…` — organizer activates check-in on event #3 (at the EDITED time)](https://stellar.expert/explorer/testnet/tx/fa5f13d857f5814d081dcec84d64311e915a8c66410f5f717de1d790fb94d406)
 - [`c8369008…` — g2 checks in by scanning the event QR; the deposit refunds in the same transaction](https://stellar.expert/explorer/testnet/tx/c8369008f25c0d4f65dd448366da91166da13073871792f5cb1fe04c6a4d5acc)
 - [`48f0eaeb…` — PARTICIPANT settle of the no-show event #4 (by the no-show wallet, one of its holders): refunds + bond split among holders; the organizer received nothing](https://stellar.expert/explorer/testnet/tx/48f0eaeba90d7031ccd378ba848fe2fa61690eeffa52b7286b02cbb40540b65d)
-- [`61d2fa56…` — PARTICIPANT settle of event #3 by the attendee g2: no-show deposit to the attendee, bond back to the organizer; contract balance → 0](https://stellar.expert/explorer/testnet/tx/61d2fa5657a7ff672e0690d2a90954e69692c44b4bc559c8c9a01c50212d2c5a)
+- [`61d2fa56…` — PARTICIPANT settle of event #3 by the attendee g2: no-show deposit to the attendee, bond back to the organizer; contract balance → 0](https://stellar.expert/explorer/testnet/tx/61d2fa5657a7ff672e0690d2a90954e69692c44b4bc559c8c9a01c50212d2c5)
 
 ## Repository layout
 
@@ -236,13 +275,13 @@ Real transactions from that run, in order (`stellar.expert` links):
 │   ├── src/
 │   │   ├── features/        # landing sections, home, explore, event detail,
 │   │   │                    #   manage, create, my spots, dashboard, profile,
-│   │   │                    #   scan (QR scanner), design system
+│   │   │                    #   scan (QR scanner), roadmap, design system
 │   │   ├── components/      # app shell, event/reservation cards, QR display,
 │   │   │                    #   connect-wallet dialog, ui kit (Tailwind 4)
 │   │   ├── hooks/           # useEvents (discovery + windows), useMutations
 │   │   │                    #   (every on-chain action + chain-effect rescue)
 │   │   ├── lib/
-│   │   │   ├── stellar/     # THE swapped layer: constants, scval codec,
+│   │   │   ├── stellar/     # THE chain layer: constants, scval codec,
 │   │   │   │                #   reads, views, transaction pipeline, QR codec
 │   │   │   ├── wallet/      # WalletProvider + the Freighter adapter
 │   │   │   ├── preview/     # opt-in, clearly-labeled design preview
@@ -295,8 +334,8 @@ See [.env.example](.env.example) for the complete, documented list. Summary: eve
 | --- | --- | --- |
 | Contract unit/integration | 21 suites: lifecycle, guards, policies + remainder math, bond splits, the transfer-then-re-reserve reproduction, rights stripping, one-time editing, replay/nounce, participant-gated settle (outsider/organizer rejection #39, transferor settler, organizer-participant, empty-event bond recovery) + idempotent double-settle with exact reconciliation, pagination | ✅ `cargo test` — 21 passed |
 | Contract build | `wasm32v1-none` release build | ✅ 79 KB optimized wasm |
-| Frontend | 22 suites / 197 tests (vitest, jsdom): hooks, wallet adapter, create/explore/detail/manage/scan journeys, the QR-validation scenarios A–G + stale-QR, the one-time-edit modal, the participant-gated settlement card, My Spots ownership sections, formatting, categorization, preview data + `tsc --strict` + production build | ✅ all green |
-| **Live Testnet** | `scripts/testnet-smoke.sh` full product lifecycle, plus `scripts/testnet-verify-fixes.sh` — the transfer-accounting / one-time-edit / organizer-no-show-bond scenarios with per-stroop balance reconciliation | ✅ **all checks pass** (real tx hashes below) |
+| Frontend | 23 suites / 203 tests (vitest, jsdom): hooks, wallet adapter, create/explore/detail/manage/scan journeys, the QR-validation scenarios A–G + stale-QR, the one-time-edit modal, the participant-gated settlement card, My Spots ownership sections, the product roadmap page (milestone/status honesty contract), formatting, categorization, preview data + `tsc --strict` + production build | ✅ all green |
+| **Live Testnet** | `scripts/testnet-smoke.sh` full product lifecycle, plus `scripts/testnet-verify-fixes.sh` — the transfer-accounting / one-time-edit / organizer-no-show-bond scenarios with per-stroop balance reconciliation | ✅ **all checks pass** (real tx hashes above) |
 
 ## Deploying to Vercel (user-managed)
 
@@ -310,19 +349,37 @@ The frontend is a static Vite SPA — no server, no API keys:
 
 Prefer dashboard settings? Setting Root Directory to `web` also works — `web/vercel.json` covers that setup. The two configs never conflict: Vercel only reads the `vercel.json` that sits in the active root directory.
 
+## Documentation and resources
+
+Project docs:
+
+- [docs/SETTLEMENT.md](docs/SETTLEMENT.md) — the participant-triggered settlement architecture, security model and costs.
+- [docs/MIGRATION.md](docs/MIGRATION.md) — what changed from the original Gno.land version during the Stellar port, and why.
+- [The product roadmap](https://turnupnow.vercel.app/roadmap) — where TurnUp goes next, milestone by milestone.
+
+Official Stellar and Soroban references used by this codebase:
+
+- [Stellar docs — fundamentals, networks, assets](https://developers.stellar.org/docs/learn/fundamentals/networks) — network passphrases ("Test SDF Network ; September 2015") and asset fundamentals.
+- [Soroban docs (smart contracts)](https://developers.stellar.org/docs/data/smart-contracts) — contract authoring, the token interface and the Stellar Asset Contract.
+- [Soroban RPC](https://developers.stellar.org/docs/data/rpc) — `simulateTransaction` / `sendTransaction` / `getTransaction`, the endpoints this frontend talks to.
+- [Freighter](https://freighter.app/) — the reference Stellar wallet this app connects to, via the official [`@stellar/freighter-api`](https://www.npmjs.com/package/@stellar/freighter-api) client.
+- [stellar.expert](https://stellar.expert/explorer/testnet) — the explorer used for on-chain verification links throughout this README.
+- [Circle's USDC on Stellar](https://developers.circle.com/stablecoins/quickstarts/setup-usdc-trustline-stellar) — the official issuer accounts the app registers as the USDC deposit asset.
+
 ## Honest limitations (what is NOT done or is mocked)
 
 - **Nothing is mocked** in the sense the project rules care about: no fake balances, no fake transactions, no demo wallets. Every number in the UI comes from the live chain.
 - Testnet-only by default; a Mainnet deployment requires a new contract deployment + env changes and has **not** been exercised.
+- **No ticket sales yet** — TurnUp today takes refundable reservation deposits only. Ticketing, discounts, waitlists and the other roadmap items do not exist in this codebase (see the [Roadmap](#roadmap)).
 - The contract has **no upgrade path by design** (immutability first); a v2 would be a new deployment.
 - Settlement executes all payouts in a single transaction, so capacity is capped at 500 (practical Soroban budget); chunked settlement is future work for stadium-scale events.
 - Settlement is participant-triggered by design (no keeper/cron service exists): an ended event is settled by any of its participants. If literally every participant of an ended event never acts, the event stays unsettled — no funds are lost and any participant (or, for never-reserved events, the organizer) can still settle at any time.
 - USDC on **Testnet** uses Circle's testnet issuer, whose distribution is faucet/allowlist-gated; the app displays true on-chain balances (zero without a trustline). Adding a trustline from inside the app is not implemented — use your wallet.
-- Camera scanning uses `jsQR` with a manual paste path (exactly as in the original); on browsers without camera access the manual path is the only option.
+- Camera scanning uses `jsQR` with a manual paste path; on browsers without camera access the manual path is the only option.
 - Organizer editability is a **one-time** full schedule update (`update_event`: name, description, location + the four timestamps, only before check-in begins); event deletion does not exist by design (financial events are immutable history).
 
 ## Credits
 
-TurnUp was originally built as a Gno.land event-deposit product (repository: `Abd00lmalik/turnup`) and has been fully rebuilt, redesigned and redeployed natively on Stellar for **Stellar Hacks: Full Orbit**. The strongest product ideas — deposit-backed RSVPs, instant check-in refunds, participant-triggered settlement, organizer failure protection — were ported deliberately, with every one of the old platform's failure modes redesigned away (see [docs/MIGRATION.md](docs/MIGRATION.md)).
+TurnUp was originally built as a Gno.land event-deposit product (repository: `Abd00lmalik/turnup`) and has been fully rebuilt natively on Stellar for **Stellar Hacks: Full Orbit**. The strongest product ideas — deposit-backed RSVPs, instant check-in refunds, participant-triggered settlement, organizer failure protection — were ported deliberately, with every one of the old platform's failure modes redesigned away (see [docs/MIGRATION.md](docs/MIGRATION.md) for the full migration notes).
 
 MIT licensed. Built by [Abd00lmalik](https://github.com/Abd00lmalik).

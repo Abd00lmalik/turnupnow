@@ -2,7 +2,7 @@
 
 //! Unit tests for the TurnUp Soroban contract.
 //!
-//! These mirror the audited Gno.land predecessor's test coverage
+//! These mirror the original product's audited test coverage
 //! (full lifecycle, guards, policies, remainders) plus the new
 //! Stellar-specific rules: SAC-token escrow, the event check-in QR
 //! (organizer-managed secret, guest-scanned — exactly as in the
@@ -31,8 +31,8 @@ const CUTOFF: u64 = T0 + 3600;
 const CHECKIN_OPEN: u64 = T0 + 7200;
 const END: u64 = T0 + 10_800;
 const EVENT_TIME: u64 = T0 + 9_800;
-/// The organizer-chosen event check-in secret (mirrors the Gno.land
-/// predecessor's CreateEvent ... secret argument). >= 8 chars.
+/// The organizer-chosen event check-in secret (mirrors the original
+/// product's CreateEvent ... secret argument). >= 8 chars.
 const SECRET: &str = "tu-checkin-secret-01";
 /// A rotated replacement secret.
 const SECRET2: &str = "tu-checkin-secret-02";
@@ -266,7 +266,7 @@ fn create_event_escrows_bond_and_validates() {
         Err(Ok(Error::CutoffMustBeFuture))
     );
     // Short check-in secrets are rejected (min 8 chars, as in the
-    // predecessor realm).
+    // original product).
     let short_secret = SString::from_str(env, "short");
     assert_eq!(
         ctx.client.try_create_event(

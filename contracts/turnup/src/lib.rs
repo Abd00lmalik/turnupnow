@@ -38,8 +38,8 @@
 //!   at creation (and may rotate it while the event is live); the public
 //!   `get_event_qr` view issues the payload
 //!   `turnup://checkin/<eventID>/<secret>`, and `check_in` verifies the
-//!   scanned secret on-chain - exactly the QR model of the Gno.land
-//!   predecessor (guests scan the event QR at the venue).
+//!   scanned secret on-chain - exactly the original TurnUp QR model
+//!   (guests scan the event QR at the venue).
 //! - **Transfer accounting**: an accepted transfer moves the reservation to
 //!   the receiver irrevocably - the previous holder's reservation record and
 //!   holder-index entry are removed (their spot list can never show the
@@ -64,7 +64,7 @@
 //!   double-spend; a failed call reverts all state.
 //! - Deterministic accounting: holder order is a `Vec` (never a map
 //!   iteration), and indivisible remainders go one-by-one to the earliest
-//!   holders/attendees, mirroring the audited Gno.land predecessor rules.
+//!   holders/attendees, mirroring the original product's audited split rules.
 //! - This contract holds no long-term secrets beyond the per-event check-in
 //!   secret, which the organizer may rotate at any time before settlement.
 
@@ -77,7 +77,7 @@ use soroban_sdk::{
 mod test;
 
 // ---------------------------------------------------------------------------
-// Lifecycle constants (mirroring the audited Gno.land predecessor rules)
+// Lifecycle constants (mirroring the original product's audited rules)
 // ---------------------------------------------------------------------------
 
 pub const STATUS_OPEN: u32 = 1;
@@ -204,7 +204,7 @@ pub struct EventView {
 
 /// Display-safe snapshot of one wallet's reservation (zero-sentinel when the
 /// wallet holds no reservation for the event: `state == 0`). Same five
-/// fields as the Gno.land predecessor's ReservationView.
+/// fields as the original product's ReservationView.
 #[contracttype]
 pub struct ReservationView {
     pub state: u32,
@@ -736,7 +736,7 @@ impl TurnUp {
     /// Record attendance for the GUEST who scanned the event's check-in QR
     /// (payload `turnup://checkin/<eventID>/<secret>`, issued by the public
     /// `get_event_qr` view) and refund their deposit immediately, in the same
-    /// transaction. This mirrors the Gno.land predecessor's CheckIn exactly:
+    /// transaction. This mirrors the original product's CheckIn exactly:
     /// the organizer displays the event QR at the venue, guests scan it and
     /// check themselves in.
     ///
@@ -1089,7 +1089,7 @@ impl TurnUp {
         }
     }
 
-    /// The event's check-in QR payload, exactly in the Gno.land predecessor's
+    /// The event's check-in QR payload, exactly in the original product's
     /// format: `turnup://checkin/<eventID>/<secret>`. `Error::EventNotFound`
     /// for unknown ids. Displayed by the organizer at the venue and scanned
     /// by guests; `check_in` verifies the secret on-chain.

@@ -49,8 +49,11 @@ export function Footer() {
               <Link to="/#how-it-works" className={linkClass}>
                 How it works
               </Link>
+              <Link to="/roadmap" className={linkClass}>
+                Product roadmap
+              </Link>
               <a
-                href="https://github.com/Abd00lmalik/turnup"
+                href="https://github.com/Abd00lmalik/turnupnow"
                 target="_blank"
                 rel="noreferrer"
                 className={linkClass}
@@ -58,12 +61,12 @@ export function Footer() {
                 Source code
               </a>
               <a
-                href="https://docs.gno.land"
+                href="https://developers.stellar.org/"
                 target="_blank"
                 rel="noreferrer"
                 className={linkClass}
               >
-                Gno docs
+                Stellar docs
               </a>
             </div>
           </nav>
