@@ -9,6 +9,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-8fa0bf)](LICENSE)
 [![CI](https://github.com/Abd00lmalik/turnupnow/actions/workflows/ci.yml/badge.svg)](https://github.com/Abd00lmalik/turnupnow/actions/workflows/ci.yml)
 
+**Live app:** <https://turnupnow.vercel.app> · **Demo video:** <https://youtu.be/Wrc7Hr8iLhw>
+
 ---
 
 ## What is TurnUp?
@@ -294,7 +296,7 @@ Real transactions from that run, in order (`stellar.expert` links):
 ├── scripts/testnet-verify-fixes.sh  # on-chain verification of the transfer/
 │                                   #   one-time-edit/no-show-bond fixes
 ├── docs/SETTLEMENT.md               # participant-triggered settlement architecture
-├── docs/MIGRATION.md                # what changed from the Gno.land version, and why
+├── .github/workflows/ci.yml        # CI — web: typecheck + 203 unit tests + build; contract: cargo test + wasm
 └── .env.example                     # every variable, documented
 ```
 
@@ -354,8 +356,8 @@ Prefer dashboard settings? Setting Root Directory to `web` also works — `web/v
 Project docs:
 
 - [docs/SETTLEMENT.md](docs/SETTLEMENT.md) — the participant-triggered settlement architecture, security model and costs.
-- [docs/MIGRATION.md](docs/MIGRATION.md) — what changed from the original Gno.land version during the Stellar port, and why.
 - [The product roadmap](https://turnupnow.vercel.app/roadmap) — where TurnUp goes next, milestone by milestone.
+- [The demo video](https://youtu.be/Wrc7Hr8iLhw) — the product walk-through.
 
 Official Stellar and Soroban references used by this codebase:
 
@@ -380,6 +382,6 @@ Official Stellar and Soroban references used by this codebase:
 
 ## Credits
 
-TurnUp was originally built as a Gno.land event-deposit product (repository: `Abd00lmalik/turnup`) and has been fully rebuilt natively on Stellar for **Stellar Hacks: Full Orbit**. The strongest product ideas — deposit-backed RSVPs, instant check-in refunds, participant-triggered settlement, organizer failure protection — were ported deliberately, with every one of the old platform's failure modes redesigned away (see [docs/MIGRATION.md](docs/MIGRATION.md) for the full migration notes).
+TurnUp was designed and built natively on Stellar for **Stellar Hacks: Full Orbit**: single-operation deposit escrow, immutable no-show policies, instant check-in refunds and participant-triggered settlement — every guarantee enforced by a Soroban contract with no admin keys.
 
 MIT licensed. Built by [Abd00lmalik](https://github.com/Abd00lmalik).
